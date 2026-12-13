@@ -6,7 +6,6 @@ import { runCompanyLabWithAutoPolicyForAllCompanies } from "../app/lib/v2/compan
 import { createStandardAiProvider } from "../app/lib/v2/companyLab/standardAi/policy";
 import { resolveEvaluationHistory } from "../app/lib/v2/companyLab/evaluation/evaluationHistory";
 import { computeCompanyEvaluationSnapshot } from "../app/lib/v2/companyLab/evaluation/evaluationSemantics";
-import { computeMaxDividendUsd } from "../app/lib/v2/finance/dividend";
 import type { CompanyId } from "../app/lib/v2/sales/types";
 import type { CapitalProjectType } from "../app/lib/v2/capex/types";
 import { ratio } from "../app/lib/v2/core/units";
