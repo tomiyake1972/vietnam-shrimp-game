@@ -8,17 +8,37 @@
 //   - 未実装の効果を、実装済みの効果と同じ並びで見せない。
 //   - 算定できない投資回収を、それらしい数字で埋めない。
 
-import { InvestmentCardViewModel } from "../investmentPlanningViewModel";
+import { InvestmentCardViewModel, capexUnitCostUsdPerCapacityTon } from "../investmentPlanningViewModel";
 import { CapitalProjectType } from "../../../lib/v2/capex";
 import { INFO_VALUE_CLASS, INFO_VALUE_STRONG_CLASS, NO_VALUE_TEXT } from "./panelStyles";
+
+/**
+ * 【UI-CLARITY-2 D2】前四半期の実績がまだ無いだけで算定できない項目の表示。
+ * 「算定対象外」（実装としてそもそも出せない）とは意味が違うので文言を分ける。
+ */
+const AVAILABLE_FROM_TURN2_TEXT = "Turn 2 以降に表示されます";
 
 interface InvestmentCardListProps {
   readonly cards: readonly InvestmentCardViewModel[];
   readonly currentCashUsd: number;
   readonly draftPaymentThisQuarterUsd: number;
   readonly isDuplicate: (projectType: CapitalProjectType) => boolean;
-  readonly onAdd: (projectType: CapitalProjectType) => void;
+  /**
+   * 【複数工場CAPEX Targeting修正】targetFactoryIdは、この会社が複数Factoryを
+   * 持つ場合に呼び出し側（DecisionEditor.tsx）が選択中の対象Factoryを渡す
+   * （newFactoryConstructionは対象Factoryを新設する案件のため渡さない）。
+   * 単一Factory企業ではundefinedのままでよい（主工場へ自動的に適用される）。
+   */
+  readonly onAdd: (projectType: CapitalProjectType, targetFactoryId?: string) => void;
+  /** 【複数工場CAPEX Targeting修正】onAdd呼び出し時にnewFactoryConstruction以外の案件へ渡す対象Factory。 */
+  readonly targetFactoryId?: string;
   readonly disabled: boolean;
+  /**
+   * 【Test15新設】案件種別ごとの追加ブロック理由（例: 新工場建設の4工場上限）。
+   * 文字列を返すとその種別の「ドラフトへ追加」ボタンがdisabledになり、理由が表示される。
+   * 省略時・undefined返却時はブロックしない（既存の挙動を変えない）。
+   */
+  readonly extraBlockedReasonByType?: (projectType: CapitalProjectType) => string | undefined;
 }
 
 function usd(value: number): string {
@@ -33,13 +53,21 @@ function units(value: number): string {
   return Math.round(value).toLocaleString("en-US");
 }
 
-function Field(props: { readonly label: string; readonly value: string; readonly emphasis?: boolean; readonly tone?: "warn" | "bad" | "good" }) {
+function Field(props: {
+  readonly label: string;
+  readonly value: string;
+  readonly emphasis?: boolean;
+  readonly tone?: "warn" | "bad" | "good";
+  readonly testId?: string;
+}) {
   const toneClass =
     props.tone === "bad" ? "text-rose-300" : props.tone === "warn" ? "text-amber-300" : props.tone === "good" ? "text-teal-300" : undefined;
   return (
     <div className="flex flex-col">
       <span className="text-[10px] text-gray-500">{props.label}</span>
-      <span className={`text-[11px] ${toneClass ?? (props.emphasis ? INFO_VALUE_STRONG_CLASS : INFO_VALUE_CLASS)}`}>{props.value}</span>
+      <span className={`text-[11px] ${toneClass ?? (props.emphasis ? INFO_VALUE_STRONG_CLASS : INFO_VALUE_CLASS)}`} data-testid={props.testId}>
+        {props.value}
+      </span>
     </div>
   );
 }
@@ -53,6 +81,7 @@ export default function InvestmentCardList(props: InvestmentCardListProps) {
         const c = card.candidate;
         const affordable = props.currentCashUsd - props.draftPaymentThisQuarterUsd >= c.thisQuarterExpectedPaymentUsd;
         const duplicate = props.isDuplicate(card.projectType);
+        const extraBlockedReason = props.extraBlockedReasonByType?.(card.projectType);
 
         return (
           <div key={card.projectType} className="bg-gray-900/60 border border-gray-700/60 rounded-lg px-3 py-2 space-y-2">
@@ -64,13 +93,17 @@ export default function InvestmentCardList(props: InvestmentCardListProps) {
               </div>
               <button
                 type="button"
-                disabled={disabled}
-                onClick={() => props.onAdd(card.projectType)}
+                disabled={disabled || extraBlockedReason !== undefined}
+                onClick={() => props.onAdd(card.projectType, card.projectType === "newFactoryConstruction" ? undefined : props.targetFactoryId)}
                 className="shrink-0 text-[11px] px-2 py-1 rounded bg-sky-900/70 border border-sky-500/70 text-sky-50 hover:bg-sky-800/70 disabled:opacity-50 disabled:bg-gray-800 disabled:border-gray-600 disabled:text-gray-400"
               >
                 ドラフトへ追加
               </button>
             </div>
+
+            {extraBlockedReason !== undefined && (
+              <div className="bg-amber-950/40 border border-amber-700/50 rounded px-2 py-1 text-[10px] text-amber-200">{extraBlockedReason}</div>
+            )}
 
             {/* 主要項目 */}
             <div className="grid grid-cols-3 gap-x-3 gap-y-1.5">
@@ -84,6 +117,44 @@ export default function InvestmentCardList(props: InvestmentCardListProps) {
                 label="投資完成後能力"
                 value={card.capacityAfterTons !== undefined ? tons(card.capacityAfterTons) : NO_VALUE_TEXT}
                 emphasis
+              />
+
+              {/* 【UI-CLARITY-1 A-4】案件どうしの割高・割安を比べられるようにする。
+                  能力が増えない案件は割り算が意味を持たないため「—」。 */}
+              <Field
+                label="能力1t（四半期）あたり投資額"
+                value={(() => {
+                  const unitCost = capexUnitCostUsdPerCapacityTon(c.totalInvestmentUsd, card.capacityIncreaseTons);
+                  return unitCost === undefined ? NO_VALUE_TEXT : `${usd(unitCost)} / t`;
+                })()}
+                testId={`capex-unit-cost-${card.projectType}`}
+              />
+              {/* 【UI-CLARITY-1 A-4】単価だけを見ると、限界利益率の高い商品の案件が
+                  不当に割高に見える（実測でVAPは単価12倍だが回収は PD より良い）。
+                  稼ぎ側を必ず並べる。 */}
+              {/* 【UI-CLARITY-2 D2】Turn 1 は前四半期の実績が無いため算定できない。
+                  「－」だけでは実装の制限と区別がつかないので、理由を書く。 */}
+              <Field
+                label="前四半期の限界利益（生産1tあたり）"
+                value={
+                  card.targetProductMarginUsdPerProducedTon !== undefined
+                    ? `${usd(card.targetProductMarginUsdPerProducedTon)} / t`
+                    : card.metricsRequirePriorQuarterResult === true
+                      ? AVAILABLE_FROM_TURN2_TEXT
+                      : NO_VALUE_TEXT
+                }
+                testId={`capex-margin-per-ton-${card.projectType}`}
+              />
+              <Field
+                label="単価の回収年数（目安）"
+                value={
+                  card.unitCostYearsOfMargin !== undefined
+                    ? `${card.unitCostYearsOfMargin.toFixed(1)} 年`
+                    : card.metricsRequirePriorQuarterResult === true
+                      ? AVAILABLE_FROM_TURN2_TEXT
+                      : NO_VALUE_TEXT
+                }
+                testId={`capex-unit-cost-years-${card.projectType}`}
               />
 
               <Field label="必要工場スペース" value={units(card.requiredSpaceUnits)} tone={card.fitsInFactorySpace ? undefined : "bad"} />
@@ -116,7 +187,9 @@ export default function InvestmentCardList(props: InvestmentCardListProps) {
                 value={
                   card.payback.isComputable && card.payback.paybackYears !== undefined
                     ? `約${card.payback.paybackYears.toFixed(1)}年`
-                    : "現在の実装では算定対象外"
+                    : card.payback.requiresPriorQuarterResult === true
+                      ? AVAILABLE_FROM_TURN2_TEXT
+                      : "現在の実装では算定対象外"
                 }
                 emphasis={card.payback.isComputable}
               />

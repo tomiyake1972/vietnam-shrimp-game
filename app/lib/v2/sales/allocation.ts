@@ -14,7 +14,11 @@
 //     承認済み取引枠)）を超えない（安値による過剰受注の防止）
 //   - 入力順に依存しない（配列の合計・比較はすべて順序非依存の演算のみで構成）
 //   - 上限に達した会社の未配分需要は、まだ達していない会社へ自動的に再配分される
-//   - 5社以外の外部選択肢（他産地供給者・非購入）も1参加者として競争する
+//   - 5社以外の外部選択肢も1参加者として競争する
+//     【TIERED-MKT-P1D・正式定義】外部選択肢＝「ゲームに登場しない他のベトナム企業へ
+//     流れる需要＋購買を見送る需要」。**他産地（Ecuador/India/Indonesia等）の供給者は
+//     含まない**。他産地との競争は targetDemand 算出前の産地間配分で決着済みであり、
+//     ここへ再度入れると二重計上になる。
 
 import { HosoEqTons, UsdPerHosoEqKg, hosoEqTons, roundHosoEqTons, unwrapUnit, usdPerHosoEqKg } from "../core/units";
 import { processingCapacity, salesCoverageScore } from "./salesForce";
@@ -27,6 +31,7 @@ import {
   SalesValidationError,
 } from "./types";
 import { DemandMarketId, Product } from "../market/types";
+import { allocateMarketProductTiered } from "./tieredAllocation";
 import { PeriodV2 } from "../core/period";
 
 const EXTERNAL_OPTION_ID = "__external_option__";
@@ -80,6 +85,11 @@ export function computeCompetitivenessBreakdown(
   // 既定パラメータでは寄与は厳密に0（0×x=0、末尾への加算は合計をビット単位で
   // 変えない＝既存の全計算・全テストと完全に一致する）。
   const salesBase = (entry.salesBaseScore !== undefined ? unwrapUnit(entry.salesBaseScore) : unwrapUnit(params.neutralScore)) / 100;
+  // 【Test15新設】VAP能力合成係数。product!=="vap"のentryでは、値が設定されて
+  // いても構造的に寄与0とする（HOSO/PDのentryはvapCapabilityScoreを一切読まない。
+  // ウェイトが0であることに依存せず、商品ゲートそのものでHOSO/PD非影響を保証する）。
+  const vapCapabilityRaw = (entry.vapCapabilityScore !== undefined ? unwrapUnit(entry.vapCapabilityScore) : unwrapUnit(params.neutralScore)) / 100;
+  const vapCapability = entry.product === "vap" ? vapCapabilityRaw : 0;
 
   return {
     priceContribution: w.price * priceContributionRatio,
@@ -88,6 +98,7 @@ export function computeCompetitivenessBreakdown(
     qualityContribution: w.quality * quality,
     deliveryReliabilityContribution: w.deliveryReliability * reliability,
     salesBaseContribution: w.salesBase * salesBase,
+    vapCapabilityContribution: w.vapCapability * vapCapability,
     rawPriceScore,
     clampedPriceScore,
     isPriceScoreAtCeiling: clampedPriceScore >= params.maximumPriceCompetitiveness - EPSILON,
@@ -117,6 +128,7 @@ const COMPETITIVENESS_CONTRIBUTION_KEYS: {
   quality: "qualityContribution",
   deliveryReliability: "deliveryReliabilityContribution",
   salesBase: "salesBaseContribution",
+  vapCapability: "vapCapabilityContribution",
 };
 
 /**
@@ -220,8 +232,37 @@ export function allocateMarketProduct(
   entries: readonly CompanySalesPlanEntry[],
   basePrice: UsdPerHosoEqKg,
   targetDemand: HosoEqTons,
-  params: SalesParameters
+  params: SalesParameters,
+  /**
+   * 【Phase 6C・営業能力 SSoT】会社×市場ごとに実際に適用された営業工数能力
+   * （キーは `${companyId}::${market}`、値は工数トン）。
+   * sales/marketEffort.ts の applyMarketSalesEffortCapacity が返す値をそのまま渡す。
+   *
+   * 【なぜ必要か】従来この関数は processingCapacity(headcount) を自分で呼び直しており、
+   * 会社全体営業能力モデル（sales/salesCapacityModel.ts）を通らなかった。その結果、
+   * 販売計画は会社全体モデルで縮小されるのに、成約配分では**旧・市場別曲線が二重に効く**
+   * という SSoT の穴になっていた（Phase 6B の市場配分監査で発見）。
+   *
+   * 未指定なら従来どおり processingCapacity(headcount) を使う（既定モデルでは同値）。
+   */
+  salesCapacityByCompanyMarket?: ReadonlyMap<string, number>
 ): MarketProductAllocationResult {
+  // 【ENG-TIERED-MKT-1】opt-in の三層顧客＋全社同時配分。**未指定は必ず legacyWaterfall**
+  // であり、その場合この分岐は素通りして以下の既存コードがそのまま動く
+  // （既定パラメータは marketAllocationMode を持たないため、既存挙動はビット単位で不変）。
+  if (params.marketAllocationMode === "tieredSimultaneousAllocation") {
+    return allocateMarketProductTiered({
+      market,
+      product,
+      period,
+      entries,
+      basePrice,
+      targetDemand,
+      params,
+      salesCapacityByCompanyMarket,
+    }).result;
+  }
+
   const relevant = entries.filter((e) => e.market === market && e.product === product);
   const sorted = [...relevant].sort((a, b) => a.companyId.localeCompare(b.companyId));
 
@@ -243,7 +284,13 @@ export function allocateMarketProduct(
     const askPrice = usdPerHosoEqKg(rawAskPrice);
 
     const coverage = salesCoverageScore(entry.salesForceHeadcount, params);
-    const capacity = processingCapacity(entry.salesForceHeadcount, params);
+    // 【Phase 6C】営業能力の唯一の情報源（SSoT）から取る。工数トン → 商品トンへは
+    // 当該商品の営業工数係数で割り戻す（工数の単位を混ぜない）。
+    const appliedEffortCapacity = salesCapacityByCompanyMarket?.get(`${entry.companyId}::${entry.market}`);
+    const capacity =
+      appliedEffortCapacity !== undefined
+        ? hosoEqTons(appliedEffortCapacity / params.salesEffortCoefficients[entry.product])
+        : processingCapacity(entry.salesForceHeadcount, params);
     const breakdown = computeCompetitivenessBreakdown(entry, askPrice, basePrice, coverage, params);
     // 【SAI-5 監査指摘A・修正】以前はここで内訳を手書きで5項目だけ合計しており、
     // 公開ヘルパーcomputeCompetitivenessWeight（6項目）と実エンジンの計算が

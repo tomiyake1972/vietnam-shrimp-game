@@ -18,6 +18,7 @@ import { DemandMarketId, Product } from "../../../market/types";
 import { CompanySalesPlanEntry, PlanCostExpectation } from "../../../sales/types";
 import { SalesParameters, SALES_PARAMETERS_V1 } from "../../../sales/parameters";
 import { allocateHeadcountAcrossMarkets, computeMarketSalesEffort, salesEffortWeightedQuantity } from "../../../sales/marketEffort";
+import { computeMarketSalesCapacities } from "../../../sales/salesCapacityModel";
 import { minimumAcceptablePremium, orderQuantityFactor } from "../../premiumPolicy";
 import { CompanyFixture } from "../../types";
 import { StandardAiParameters, STANDARD_AI_PARAMETERS_V1 } from "../parameters";
@@ -39,6 +40,245 @@ function ratioAdjustmentToUsd(ratioAdjustment: number, referencePrice: number | 
  * （STANDARD_AI_PARAMETERS_V1.salesUtilizationTarget = 0.8のため、パラメータ未指定・
  * 未バイアス時は従来と完全に同じ挙動）。5社異質モデルの差し込み口。
  */
+/**
+ * 【Batch 002】市場×商品別の観測需要と採算性から、市場間の按分重みを求める。
+ *
+ * 【なぜ必要か】従来の按分は「前期参照価格が首位の市場へ50%、残り4市場へ均等」で、
+ * 市場規模を一切見ていなかった。単価が高く規模の小さい日本市場に営業力の半分が
+ * 機械的に集中する（JP19問題）のは、この規則の直接の帰結である。
+ *
+ * 【スコアの定義（§11）】
+ *   marketOpportunityScore = 観測上の獲得可能需要 × 期待貢献利益
+ *     獲得可能需要 = observedDemand × maximumSupplierShare
+ *     期待貢献利益 = 参照売価 − 想定加工費（1トンあたり、負なら機会なしとして0）
+ *
+ * maximumSupplierShare は sales/parameters.ts の共有パラメータをそのまま参照する
+ * （AI側に 0.35 をhard-codeしない）。
+ *
+ * 【hard capを置いていない】特定市場の人数上限・単一市場シェア上限のような
+ * 恣意的な上限は設けない。観測需要が大きい市場の重みが自然に大きくなるだけであり、
+ * 市場規模が変われば重みも連続的に変わる。
+ *
+ * 観測需要が公開されていない場合（旧スナップショット等）は undefined を返し、
+ * 呼び出し側は従来の重みへフォールバックする（挙動を壊さない）。
+ */
+/**
+ * 【説明可能性のための内訳（2026-08-08追加）】重みそのものは変えず、
+ * 重みを構成した決定論的な計算値をそのまま外へ出すための器。
+ * 「なぜ日本に3人で中国に13人なのか」を実数で辿れるようにするためのものであり、
+ * この値から重みを再計算したり、生成AIに理由を考えさせたりはしない。
+ */
+export interface MarketOpportunityComponent {
+  readonly market: DemandMarketId;
+  readonly product: Product;
+  /** 観測需要（原則2四半期前の実績。hidden true demandではない）。 */
+  readonly observedDemand: number;
+  /** 獲得可能需要 = observedDemand × maximumSupplierShare。 */
+  readonly attainableDemand: number;
+  /** 参照売価（未観測ならnull。推測で埋めない）。 */
+  readonly referencePriceUsdPerHosoEqKg: number | null;
+  /** 期待貢献 = 参照売価 − 加工コスト（参照売価が未観測なら1として規模のみで按分）。 */
+  readonly expectedContributionUsdPerHosoEqKg: number;
+  /** 正規化前の機会スコア = attainableDemand × expectedContribution。 */
+  readonly opportunityScore: number;
+  /** 正規化後の按分重み（この商品の全市場合計が1）。 */
+  readonly normalizedWeight: number;
+}
+
+/**
+ * 【Phase 6】1つの市場×商品の観測上の機会（唯一の計算箇所）。
+ *
+ * 按分重み（buildMarketOpportunityWeights）と Commercial Ambition の両方が
+ * **この関数だけ**を使う。同じ「獲得可能需要」「期待貢献」を2箇所で別々に
+ * 計算しないための共有点である。
+ */
+export function observableOpportunityCell(
+  observation: StandardAiObservation,
+  market: DemandMarketId,
+  product: Product,
+  salesParams: SalesParameters
+): {
+  readonly observedDemand: number;
+  readonly attainableDemand: number;
+  readonly referencePrice: number | undefined;
+  readonly contributionPerKg: number;
+  readonly score: number;
+  /** 参照売価が観測でき、かつ期待貢献が正であること（＝採算の取れる機会）。 */
+  readonly isProfitable: boolean;
+} {
+  const entry = observation.markets.find((m) => m.market === market);
+  const observedDemand = entry?.observedDemandByProduct?.[product] ?? 0;
+  // 1社が1つの市場×商品で取れる上限（sales/allocation.ts の個社成約上限と同じ規則）。
+  const attainableDemand = observedDemand * salesParams.maximumSupplierShare;
+  const referencePrice = entry?.referencePriceByProduct?.[product];
+  const processingCost = observation.productEconomics.expectedProcessingCostUsdPerHosoEqKg[product];
+  // 参照売価が未観測（turn1等）のときは採算差が付けられないため、
+  // 規模のみで按分する（価格を推測して捏造しない）。
+  const contributionPerKg = referencePrice === undefined ? 1 : referencePrice - processingCost;
+  const score = observedDemand <= EPSILON || contributionPerKg <= 0 ? 0 : attainableDemand * contributionPerKg;
+  return {
+    observedDemand,
+    attainableDemand,
+    referencePrice,
+    contributionPerKg,
+    score,
+    isProfitable: referencePrice !== undefined && contributionPerKg > 0 && observedDemand > EPSILON,
+  };
+}
+
+/**
+ * 【Phase 6】会社が観測できる商業機会の合計。
+ *
+ * **未来の TRUE WORLD を使わない** — 参照するのは observation.markets
+ * （原則2四半期遅行の公開実績）だけである。
+ */
+export interface ObservableCommercialOpportunity {
+  readonly observableDemandTons: number;
+  readonly attainableDemandTons: number;
+  /** うち期待貢献が正の分だけ。採算が取れない需要を「機会」と数えない。 */
+  readonly attainableProfitableTons: number;
+  /** 採算つき機会の加重平均期待貢献（USD/HOSO換算kg）。機会が無ければ0。 */
+  readonly weightedContributionUsdPerKg: number;
+  /** 参照売価が1つも観測できていない（turn1等）。採算を断定しない。 */
+  readonly priceObservationMissing: boolean;
+}
+
+export function computeObservableCommercialOpportunity(
+  observation: StandardAiObservation,
+  salesParams: SalesParameters = SALES_PARAMETERS_V1
+): ObservableCommercialOpportunity {
+  let observableDemandTons = 0;
+  let attainableDemandTons = 0;
+  let attainableProfitableTons = 0;
+  let contributionWeighted = 0;
+  let anyPriceObserved = false;
+
+  for (const entry of observation.markets) {
+    for (const product of ["hoso", "pd", "vap"] as const) {
+      const cell = observableOpportunityCell(observation, entry.market, product, salesParams);
+      if (cell.observedDemand <= EPSILON) continue;
+      observableDemandTons += cell.observedDemand;
+      attainableDemandTons += cell.attainableDemand;
+      if (cell.referencePrice !== undefined) anyPriceObserved = true;
+      if (cell.isProfitable) {
+        attainableProfitableTons += cell.attainableDemand;
+        contributionWeighted += cell.attainableDemand * cell.contributionPerKg;
+      }
+    }
+  }
+
+  return {
+    observableDemandTons,
+    attainableDemandTons,
+    attainableProfitableTons,
+    weightedContributionUsdPerKg: attainableProfitableTons > EPSILON ? contributionWeighted / attainableProfitableTons : 0,
+    priceObservationMissing: !anyPriceObserved,
+  };
+}
+
+/**
+ * 【Phase SAI-GROW-2・実装指示§3・§4】会社の志向で重み付けした観測機会。
+ *
+ * 【AとBとCを混同しない】
+ *   A 市場で観測できる採算需要（＝ここで数える対象）
+ *   B 会社が現実的に取り得るshare（＝AI側の控えめ係数。**ここでは使わない**）
+ *   C 現在AIが提出する量（＝ここでは使わない。使うと循環する）
+ *
+ * engineのmaximumSupplierShareだけは制度上の上限なので掛ける（Aの定義の一部）。
+ * 重みは既存のorientation倍率（sales.tsの按分と同じclamp範囲）をそのまま再利用し、
+ * 新しい市場・商品のhardcodeは作らない。
+ */
+export function computeOrientationWeightedOpportunity(
+  observation: StandardAiObservation,
+  salesParams: SalesParameters,
+  marketOrientation: Readonly<Partial<Record<DemandMarketId, number>>>,
+  productOrientation: Readonly<Partial<Record<Product, number>>>
+): { readonly weightedAttainableProfitableTons: number; readonly orientationActive: boolean } {
+  const marketActive = Object.values(marketOrientation).some((v) => v !== undefined && v !== 1);
+  const productActive = Object.values(productOrientation).some((v) => v !== undefined && v !== 1);
+  const orientationActive = marketActive || productActive;
+  let weighted = 0;
+  for (const entry of observation.markets) {
+    for (const product of ["hoso", "pd", "vap"] as const) {
+      const cell = observableOpportunityCell(observation, entry.market, product, salesParams);
+      if (!cell.isProfitable) continue;
+      const combined = (marketOrientation[entry.market] ?? 1) * (productOrientation[product] ?? 1);
+      // 総合補正の許容範囲は既存の按分側と同一（0.70〜1.35）。
+      const clamped = Math.max(0.7, Math.min(1.35, combined));
+      weighted += cell.attainableDemand * (orientationActive ? clamped : 1);
+    }
+  }
+  return { weightedAttainableProfitableTons: weighted, orientationActive };
+}
+
+/**
+ * 【PUBLIC-COMPETITOR-3】混雑したマスの機会スコアを下げる補正係数。
+ *
+ * 混雑度が 1.0 以下のマス、混雑度が観測できないマス、weight が 0 のときは
+ * 必ず 1（＝無補正）を返す。したがってこの機能を入れる前の挙動は
+ * crowdingAvoidanceWeight = 0 で完全に再現できる。
+ */
+export function crowdingOpportunityFactor(crowdingRatio: number | undefined, weight: number): number {
+  if (crowdingRatio === undefined || !Number.isFinite(crowdingRatio)) return 1;
+  if (!Number.isFinite(weight) || weight <= 0) return 1;
+  const excess = Math.max(0, crowdingRatio - 1);
+  if (excess <= 0) return 1;
+  return 1 / (1 + weight * excess);
+}
+
+function buildMarketOpportunityWeights(
+  observation: StandardAiObservation,
+  markets: readonly DemandMarketId[],
+  salesParams: SalesParameters,
+  crowdingAvoidanceWeight: number,
+  componentsOut?: MarketOpportunityComponent[]
+): Record<Product, number[]> | undefined {
+  const hasObservedDemand = observation.markets.some((m) => m.observedDemandByProduct !== undefined);
+  if (!hasObservedDemand) return undefined;
+
+  const result = { hoso: [] as number[], pd: [] as number[], vap: [] as number[] };
+
+  for (const product of ["hoso", "pd", "vap"] as const) {
+    const detail = markets.map((market) => {
+      // 【Phase 6】獲得可能需要・期待貢献・機会スコアの計算は
+      // observableOpportunityCell へ一本化した（Commercial Ambition と同一の式）。
+      const cell = observableOpportunityCell(observation, market, product, salesParams);
+      // 【PUBLIC-COMPETITOR-3】前四半期に提示が集中していたマスは、
+      // 同じ採算でも成約価格が下押しされる。機会スコアをそのぶん割り引く。
+      const crowdingRatio = observation.markets.find((m) => m.market === market)?.observedCrowdingRatioByProduct?.[product];
+      const factor = crowdingOpportunityFactor(crowdingRatio, crowdingAvoidanceWeight);
+      return {
+        market,
+        observedDemand: cell.observedDemand,
+        obtainable: cell.attainableDemand,
+        referencePrice: cell.referencePrice,
+        contributionPerKg: cell.contributionPerKg,
+        score: cell.score * factor,
+      };
+    });
+    const scores = detail.map((d) => d.score);
+    const total = scores.reduce((sum, v) => sum + v, 0);
+    // 全市場のスコアが0（＝どこも採算が合わない／需要が観測できない）の場合は
+    // 均等配分にフォールバックする（販売をゼロにする判断はここではしない）。
+    result[product] = total > EPSILON ? scores.map((v) => v / total) : markets.map(() => 1 / markets.length);
+    if (componentsOut) {
+      detail.forEach((d, i) => {
+        componentsOut.push({
+          market: d.market,
+          product,
+          observedDemand: d.observedDemand,
+          attainableDemand: d.obtainable,
+          referencePriceUsdPerHosoEqKg: d.referencePrice ?? null,
+          expectedContributionUsdPerHosoEqKg: d.contributionPerKg,
+          opportunityScore: d.score,
+          normalizedWeight: result[product][i],
+        });
+      });
+    }
+  }
+  return result;
+}
+
 function orderFactorsByProduct(fixture: CompanyFixture, observation: StandardAiObservation, params: StandardAiParameters): ProductAmount {
   // 【SAI-4変更】PD/VAPの受注量係数に、valueAddedOrderFactorBoost（既定0）を加算する。
   // HOSOには適用しない（HOSOはpremiumPolicy.tsの対象外＝常に1のため、そもそも
@@ -139,7 +379,26 @@ export function buildStandardAiSalesPlans(
    * エンジン側と揃えている（標準AIの意思決定根拠と、エンジン適用後の実際の結果が
    * 食い違わないようにするため）。
    */
-  salesParams: SalesParameters = SALES_PARAMETERS_V1
+  salesParams: SalesParameters = SALES_PARAMETERS_V1,
+  /**
+   * 【Phase 6】Commercial Ambition による希望販売量の倍率（1以上）。
+   * 未指定なら1＝従来どおり「自社能力 × salesUtilizationTarget」だけで決まる。
+   * **これは「売りたい量」の倍率であり、生産量・契約量を直接増やすものではない**
+   * （営業工数・生産能力・納品規律の制約は下流でそのまま効く）。
+   */
+  commercialAmbitionMultiplier?: number,
+  /**
+   * 【Phase 6C】Commercial Commitment（今期どこまで市場へ取りに行くか）。
+   * vision/commercialCommitment.ts が決めた提出目標量（HOSO換算トン）。
+   *
+   * **これは「売りたい量」ではなく「今期の提出量の上限」である**。
+   * Commercial Ambition をそのまま市場へ提出すると、成約率を無視した過剰提出
+   * （Phase 6B で実測: 提出24,420t に対し成約14,425t、在庫3倍、利益−61%）に
+   * なるため、志と提出を分離する。
+   *
+   * 未指定（undefined）なら上限を掛けない＝従来どおりの挙動。
+   */
+  submissionTargetTons?: number | null
 ): SalesPlanResult {
   const diagnostics: StandardAiDiagnosticEntry[] = [];
   const capacityTotals = observation.totalCapacityByProduct;
@@ -163,10 +422,20 @@ export function buildStandardAiSalesPlans(
   const clampProductMult = (v: number) => Math.max(0.85, Math.min(1.2, v));
   const clampCombinedMult = (v: number) => Math.max(0.7, Math.min(1.35, v));
 
+  // 【Phase 6】従来はここが「自社の名目能力 × 0.8」だけであり、市場需要も Vision も
+  // 一切参照していなかった。実測ではこの式が5社・全32Qで誤差ゼロで成立し、
+  // 能力→販売希望→営業人数→成約→生産→稼働率→増設可否→能力 という閉じた循環を
+  // 作っていた（docs/standard_ai/SHRIMPX_VISION_DRIVEN_COMMERCIAL_GROWTH.md §監査）。
+  //
+  // Commercial Ambition（vision/commercialAmbition.ts）は、この供給側アンカーを
+  // **床**として保ったまま、志と観測可能な採算つき市場機会を理由に倍率を掛ける。
+  // 倍率は常に 1 以上であり、未指定なら 1（＝従来と完全に同一の挙動）。
+  // 商品構成は変えない（どの商品を伸ばすかはここで発明しない）。
+  const ambitionMultiplier = Math.max(1, commercialAmbitionMultiplier ?? 1);
   const potentialByProduct: ProductAmount = {
-    hoso: capacityTotals.hoso * params.salesUtilizationTarget,
-    pd: capacityTotals.pd * params.salesUtilizationTarget,
-    vap: capacityTotals.vap * params.salesUtilizationTarget,
+    hoso: capacityTotals.hoso * params.salesUtilizationTarget * ambitionMultiplier,
+    pd: capacityTotals.pd * params.salesUtilizationTarget * ambitionMultiplier,
+    vap: capacityTotals.vap * params.salesUtilizationTarget * ambitionMultiplier,
   };
   if (productOrientationActive) {
     // 商品志向: 商品別の目標販売数量へ倍率（0.85〜1.20にclamp）を乗じる。
@@ -275,12 +544,100 @@ export function buildStandardAiSalesPlans(
     }
   }
 
+  // 【Phase 6C】Commercial Commitment による提出量の上限。
+  // 商品構成は変えず（どの商品を削るかをここで発明しない）、全商品を同一比率で縮小する。
+  // 完成品在庫の売り切り上乗せ（excessBoost）も含めた「実際に市場へ出す量」に対して掛ける
+  // （在庫があるからといって提出を減らすのではなく、提出の総量だけを規律する。#05 §12）。
+  const submittedBeforeCommitment =
+    plannedSalesQuantityByProduct.hoso + plannedSalesQuantityByProduct.pd + plannedSalesQuantityByProduct.vap;
+  if (
+    submissionTargetTons !== undefined &&
+    submissionTargetTons !== null &&
+    submissionTargetTons >= 0 &&
+    submittedBeforeCommitment > submissionTargetTons + EPSILON
+  ) {
+    const commitmentScale = submissionTargetTons / submittedBeforeCommitment;
+    for (const product of ["hoso", "pd", "vap"] as const) {
+      plannedSalesQuantityByProduct[product] = plannedSalesQuantityByProduct[product] * commitmentScale;
+    }
+    diagnostics.push({
+      code: "COMMERCIAL_COMMITMENT_SET",
+      domain: "sales",
+      companyId: fixture.companyId,
+      severity: "info",
+      keyValues: {
+        submittedBeforeCommitment,
+        submissionTargetTons,
+        commitmentScale,
+      },
+      message:
+        `今期市場へ取りに行く量（Commercial Commitment）を${Math.round(submissionTargetTons)}トンとし、` +
+        `供給側アンカーから出た提出案${Math.round(submittedBeforeCommitment)}トンを比率${commitmentScale.toFixed(3)}で縮小した` +
+        `（志＝売りたい量とは別に、今期の提出量を規律する）。`,
+    });
+  }
+
   const markets = pressures.marketPriceRanking as readonly DemandMarketId[];
 
-  // --- 【SAI-2追加作業: 市場別営業配置・商品別営業工数】市場×商品の希望販売量を、
-  // 従来と同じ「上位市場50%・残りを均等割り」の重みでまず商品別に按分する
-  // （この按分ロジック自体は変更しない）。営業人員は行ごとではなく、この市場別
-  // 希望量から導かれる「営業工数換算需要」に応じて市場単位で配分する。
+  // --- 【Batch 002】市場×商品の希望販売量の按分重み ---
+  // 従来は「前期参照価格が首位の市場に50%、残り4市場へ均等（各12.5%）」という、
+  // 市場規模を一切見ない規則だった。単価が高く規模の小さい日本市場へ営業力の
+  // 半分が機械的に集中する（Test15のJP19問題）直接原因である。
+  //
+  // Batch 002で市場×商品別の観測需要（2四半期前の実績）が公開されたため、
+  // 市場規模と採算性の両方を反映した機会スコアで按分する。
+  // 観測需要が無い場合（旧スナップショット等）は従来の重みへフォールバックする。
+  const opportunityComponents: MarketOpportunityComponent[] = [];
+  const opportunityWeights = buildMarketOpportunityWeights(
+    observation,
+    markets,
+    salesParams,
+    params.crowdingAvoidanceWeight,
+    opportunityComponents
+  );
+  const legacyWeights = markets.map((_, idx) => (idx === 0 ? 0.5 : 0.5 / (markets.length - 1 || 1)));
+  if (opportunityWeights) {
+    diagnostics.push({
+      code: "MARKET_ALLOCATION_BY_OBSERVED_OPPORTUNITY",
+      domain: "sales",
+      companyId: fixture.companyId,
+      severity: "info",
+      keyValues: {
+        observationLagQuarters: observation.marketDemandObservationLagQuarters ?? -1,
+        sourceQuarter: observation.marketDemandSourceQuarter ?? -1,
+        ...Object.fromEntries(markets.map((m, i) => [`weight_${m}`, opportunityWeights.hoso[i]])),
+      },
+      message:
+        "市場別の販売目標を、観測需要（原則2四半期前の実績）と採算性から求めた機会スコアで按分した（価格順位だけの按分は使わない）。",
+    });
+    // 【説明可能性（2026-08-08）】重みの内訳を市場ごとに1件ずつ残す。
+    // 「なぜ日本に3人、中国に13人なのか」へ実数で答えるための決定論的な計算値であり、
+    // 生成AI側が理由を creating しないための一次情報である。
+    // HOSO換算の代表値としてhosoの内訳を出す（商品別の全量を出すと診断が膨らむため）。
+    for (const comp of opportunityComponents.filter((c) => c.product === "hoso")) {
+      diagnostics.push({
+        code: "MARKET_OPPORTUNITY_COMPONENTS",
+        domain: "sales",
+        companyId: fixture.companyId,
+        severity: "info",
+        keyValues: {
+          observedDemand: comp.observedDemand,
+          attainableDemand: comp.attainableDemand,
+          maximumSupplierShare: salesParams.maximumSupplierShare,
+          referencePriceUsdPerHosoEqKg: comp.referencePriceUsdPerHosoEqKg ?? -1,
+          expectedContributionUsdPerHosoEqKg: comp.expectedContributionUsdPerHosoEqKg,
+          opportunityScore: comp.opportunityScore,
+          normalizedWeight: comp.normalizedWeight,
+        },
+        message:
+          `${comp.market}市場: 観測需要${Math.round(comp.observedDemand)}t × 取得可能シェア` +
+          `${(salesParams.maximumSupplierShare * 100).toFixed(0)}% = 獲得可能需要${Math.round(comp.attainableDemand)}t、` +
+          `期待貢献${comp.expectedContributionUsdPerHosoEqKg.toFixed(2)}USD/kg。` +
+          `機会スコアから按分重み${(comp.normalizedWeight * 100).toFixed(1)}%と算出した。`,
+      });
+    }
+  }
+
   const desiredByMarketProduct = new Map<DemandMarketId, Record<Product, number>>();
   for (const market of markets) {
     desiredByMarketProduct.set(market, { hoso: 0, pd: 0, vap: 0 });
@@ -288,10 +645,10 @@ export function buildStandardAiSalesPlans(
   for (const product of ["hoso", "pd", "vap"] as const) {
     const totalDesired = plannedSalesQuantityByProduct[product];
     if (totalDesired <= EPSILON) continue;
+    const productBaseWeights = opportunityWeights ? opportunityWeights[product] : legacyWeights;
     if (!orientationActive) {
       markets.forEach((market, idx) => {
-        const weight = idx === 0 ? 0.5 : 0.5 / (markets.length - 1 || 1);
-        const desiredQuantity = totalDesired * weight;
+        const desiredQuantity = totalDesired * productBaseWeights[idx];
         if (desiredQuantity <= EPSILON) return;
         desiredByMarketProduct.get(market)![product] = desiredQuantity;
       });
@@ -305,7 +662,7 @@ export function buildStandardAiSalesPlans(
     //     移動が支配的になる＝他市場へ自然に移れる。
     //   - 需要ゼロ・プレミアム下限割れで基礎重み0の行は0のまま（志向だけを理由に
     //     販売を強制しない）。
-    const baseWeights = markets.map((_, idx) => (idx === 0 ? 0.5 : 0.5 / (markets.length - 1 || 1)));
+    const baseWeights = productBaseWeights;
     const adjustedWeights = markets.map((market, idx) => {
       const combined = clampCombinedMult((marketOrientation[market] ?? 1) * (productOrientation[product] ?? 1));
       return baseWeights[idx] * combined;
@@ -372,9 +729,23 @@ export function buildStandardAiSalesPlans(
   // 実際の結果」が食い違わない。
   const constrainedMarkets: { market: DemandMarketId; headcount: number; result: ReturnType<typeof computeMarketSalesEffort> }[] = [];
   const adjustedByMarketProduct = new Map<DemandMarketId, Record<Product, number>>();
+  // 【Phase 6B・SSoT】市場ごとの営業能力は sales/salesCapacityModel.ts で1箇所だけ求める。
+  // エンジン側（marketEffort.ts の applyMarketSalesEffortCapacity）と同じ関数を通すため、
+  // AI の説明とエンジン適用後の結果が食い違わない。
+  const capacityByMarket = computeMarketSalesCapacities(
+    observation.salesForceHeadcountTotal,
+    effortDemandByMarket,
+    headcountByMarket,
+    salesParams
+  );
   for (const market of marketsWithDemand) {
     const headcount = headcountByMarket.get(market) ?? 0;
-    const result = computeMarketSalesEffort(headcount, desiredByMarketProduct.get(market)!, salesParams);
+    const result = computeMarketSalesEffort(
+      headcount,
+      desiredByMarketProduct.get(market)!,
+      salesParams,
+      salesParams.salesCapacityModel && salesParams.salesCapacityModel.kind !== "perMarket" ? capacityByMarket.get(market) : undefined
+    );
     adjustedByMarketProduct.set(market, result.adjustedQuantityByProduct as Record<Product, number>);
     if (result.isConstrained) {
       constrainedMarkets.push({ market, headcount, result });

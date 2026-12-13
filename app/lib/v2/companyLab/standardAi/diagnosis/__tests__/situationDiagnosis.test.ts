@@ -21,11 +21,33 @@ function baseConfig(overrides: Partial<CompanyLabConfig> = {}): CompanyLabConfig
   return { scenarioId: "baseline", mode: "canonical", seed: "sai6-situation-diagnosis-001", turns: 8, ...overrides };
 }
 
-/** BAL会社のturn1状態（＝Test14 Turn1の初期条件そのもの。fixtures.ts参照）。 */
+/**
+ * BAL会社のturn1状態。
+ *
+ * 【2026-08-08・Test16の初期営業人数変更に伴う分離】
+ * このファイルのゴールデンケースは「営業が強い制約である状況で、Standard AIが
+ * 何をどう診断するか」を固定するものであり、**営業不足が前提条件**である。
+ *
+ * Test16でゲームの初期営業人数が60人になったため、fixtureの既定値をそのまま使うと
+ * 営業はもうボトルネックではなくなり、このテストが何を検証していたのかが失われる。
+ *
+ * そこで指示Oに従い、**このテスト専用に営業人数を低く固定**する。
+ * 「初期ゲーム状態の検証」ではなく「営業不足診断そのものの検証」であるため、
+ * 期待値を書き換えるのではなく前提条件を明示的に作る、という扱いにしてある。
+ *
+ * この値は、Test16以前のBALの初期営業人数（18人）である。
+ */
+const SALES_SHORTAGE_CASE_HEADCOUNT = 18;
+
 function setupBal(seed = "sai6-situation-diagnosis-001") {
   const { state, fixtures } = initializeCompanyLab(baseConfig({ seed }));
-  const fixture = fixtures.find((f) => f.companyId === "BAL")!;
-  const ownState = buildCompanyOwnState(state, fixture);
+  const baseFixture = fixtures.find((f) => f.companyId === "BAL")!;
+  // 営業不足ケースを意図的に作る（ゲームの初期値には依存させない）。
+  const fixture = { ...baseFixture, salesForceHeadcountTotal: SALES_SHORTAGE_CASE_HEADCOUNT };
+  const ownState = {
+    ...buildCompanyOwnState(state, baseFixture),
+    salesForceHiringState: { companyId: baseFixture.companyId, headcount: SALES_SHORTAGE_CASE_HEADCOUNT },
+  };
   const publicInfo = buildPublicMarketInfo(state);
   return { fixture, ownState, publicInfo, period: state.currentPeriod, turn: 1 };
 }
@@ -50,8 +72,26 @@ test("Test14 Turn1型ゴールデンケース: 営業が強い制約、生産能
 
   assert.equal(diagnosis!.salesFulfillmentState, "shortage", `営業が強い制約になるはずが、salesFulfillmentState=${diagnosis!.salesFulfillmentState}`);
   assert.notEqual(diagnosis!.productionLoadState, "shortage", `生産能力が制約になっているはずがないが、productionLoadState=${diagnosis!.productionLoadState}`);
-  assert.ok(diagnosis!.productionLoadRatio < 0.8, `生産能力に余力があるはずが、Production Load Ratio=${diagnosis!.productionLoadRatio}`);
-  assert.equal(diagnosis!.workerLoadState, "surplus", `Workerに余力があるはずが、workerLoadState=${diagnosis!.workerLoadState}`);
+  // 【2026-08-02・能力認識監査Phase 3対応】Production Load Ratioの分母が、名目能力
+  // （capex加算後のみ）から、実効能力・共有ボトルネック（共通前処理・凍結包装）を
+  // 反映したbinding capacityへ変わったため、比率自体は名目ベースの時より高くなる
+  // （0.855の稼働率derate＋共有ボトルネックの分だけ分母が小さくなるため）。ここでの
+  // 検証意図（生産能力がshortageの制約にならないこと）はproductionLoadState
+  // アサーションで既に確認済みであり、この比率の閾値は「shortage判定閾値
+  // （0.9）を明確に下回ること」の確認に更新する（0.8という固定値は名目capacity
+  // ベースの旧仕様に依存した値だったため、意味のある閾値へ引き直した）。
+  assert.ok(diagnosis!.productionLoadRatio < 0.9, `生産能力がshortage閾値に達していないはずが、Production Load Ratio=${diagnosis!.productionLoadRatio}`);
+  // 【Test15統合branchでのgolden更新: surplus → balanced】
+  // 商品別労働集約度（HOSO:PD:VAP = 1.0:1.2:3.0）はTest15の採用仕様であり、
+  // PD・VAPが同じトン数でもHOSOより多くの労働を要するようになった。Test14 Turn1の
+  // 商品構成（HOSO/PD/VAPを併産）では必要労働が増え、workerLoadRatioが上がって
+  // surplus判定閾値を外れ、balancedになった。これは労働集約度導入の直接的な帰結
+  // であり、診断ロジックの退行ではない（労働集約度係数そのものは変更していない）。
+  //
+  // 本テストの検証意図は「Workerが制約になっていないこと」であり、その意味は
+  // balancedでも保たれている（shortageでないことは下のassertで明示的に固定する）。
+  assert.equal(diagnosis!.workerLoadState, "balanced", `Workerの負荷状態が想定外: workerLoadState=${diagnosis!.workerLoadState}`);
+  assert.notEqual(diagnosis!.workerLoadState, "shortage", "Workerが制約（shortage）になっているはずがない");
   assert.notEqual(diagnosis!.inventoryExcessState, "surplus", `在庫に大きな問題は無いはずが、inventoryExcessState=${diagnosis!.inventoryExcessState}`);
 
   // 【SAI-6.4修正】原料は「期首在庫＋確定入荷だけでは不足（procurement needed）」であっても、
@@ -144,8 +184,14 @@ test("SAI-6.4 Golden Case: Test14 Turn1型の生産計画が22,100tより明確�
   // 戦略在庫理由なしで過剰生産しない（実装指示E-1）: 在庫過多にならない。
   assert.notEqual(diagnosis.inventoryExcessState, "surplus", "戦略在庫理由がないのに在庫過多と診断されている");
 
-  // Worker余力を認識する（実装指示E-1）。
-  assert.equal(diagnosis.workerLoadState, "surplus");
+  // Workerが制約になっていないことを認識する（実装指示E-1）。
+  // 【Test15統合branchでのgolden更新: surplus → balanced】商品別労働集約度
+  // （HOSO:PD:VAP = 1.0:1.2:3.0、Test15採用仕様）の導入によりPD・VAPの必要労働が
+  // 増え、Test14 Turn1型の商品構成ではworkerLoadRatioがsurplus閾値を外れて
+  // balancedになった。労働集約度導入の直接的な帰結であり、実装指示E-1の意図
+  // （Workerがボトルネックではないと認識できること）はbalancedでも満たされる。
+  assert.equal(diagnosis.workerLoadState, "balanced");
+  assert.notEqual(diagnosis.workerLoadState, "shortage", "Workerが制約（shortage）になっているはずがない");
 
   // 人間案（生産11,100t・国内買付8,500t）と桁・方向性が整合しているかの参考記録
   // （断定的な一致テストではない。開発日誌へも同様の値を記録する）。

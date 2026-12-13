@@ -10,6 +10,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { hosoEqTons, unwrapUnit } from "../../core/units";
 import { PeriodV2 } from "../../core/period";
+import { Product } from "../../market/types";
 import {
   salesEffortWeightedQuantity,
   computeMarketSalesEffort,
@@ -17,13 +18,31 @@ import {
   applyMarketSalesEffortCapacity,
 } from "../marketEffort";
 import { processingCapacity, validateSalesForceHeadcountBudget } from "../salesForce";
-import { SALES_PARAMETERS_V1 } from "../parameters";
+import { companySalesOrganizationCapacity } from "../salesCapacityModel";
+import { SALES_PARAMETERS_LEGACY_PER_MARKET, SALES_PARAMETERS_V1 } from "../parameters";
 import { allocateMarketProduct } from "../allocation";
 import { CompanySalesPlanEntry, SalesValidationError } from "../types";
 import { advanceSalesQuarter, initializeSalesState } from "../runner";
 import { runIndustrySimulation } from "../../industryLab/simulationRunner";
 
 const PARAMS = SALES_PARAMETERS_V1;
+
+// desiredQuantityはhosoEqTons()へ入る時点でroundHosoEqTons（= roundTo(n, 2)、
+// 小数第2位への四捨五入）を通る。このため「縮小後の効果換算合計＝市場の営業能力」
+// の一致確認は必ず丸めぶんの誤差を含み、1e-6のような厳密許容では能力値がたまたま
+// 割り切れる係数のときしか通らない（＝パラメータ校正のたびに壊れる脆いテスト）。
+//
+// 必要な許容誤差は「丸め誤差 × 営業工数係数」の積の合計で厳密に決まる:
+//   - 小数第2位への四捨五入の誤差は1商品あたり最大 0.005t（half ULP）
+//   - 効果換算合計にはそれが salesEffortCoefficients 倍で効く
+// したがって対象商品ぶんだけを数えれば足り、それ以上広げるとテストの意味が弱まる。
+// （例: VAP単独なら 0.005×3.0 = 0.015、HOSO+VAPなら 0.005×(1.0+3.0) = 0.020）
+const HOSO_EQ_TONS_ROUNDING_HALF_ULP = 0.005;
+
+/** 対象商品の営業工数係数から、丸め誤差を吸収できる最小限の許容誤差を導出する。 */
+function effortRoundingTolerance(...products: readonly Product[]): number {
+  return products.reduce((sum, p) => sum + HOSO_EQ_TONS_ROUNDING_HALF_ULP * PARAMS.salesEffortCoefficients[p], 0);
+}
 
 function entry(overrides: Partial<CompanySalesPlanEntry> = {}): CompanySalesPlanEntry {
   return {
@@ -64,7 +83,7 @@ test("2. 同じ1,000tでも、VAPの営業工数換算量はHOSOの3倍になる
 // ---------------------------------------------------------------------
 test("3. 同一市場のHOSO/PD/VAPは共有の営業工数換算能力を分け合う（片方だけの都合で無制限に増えない）", () => {
   const headcount = 5;
-  const capacity = unwrapUnit(processingCapacity(headcount, PARAMS)); // 200 + 4800*5/15 = 1800
+  const capacity = unwrapUnit(processingCapacity(headcount, PARAMS)); // baseline + max*5/(5+saturation)
   assert.equal(capacity, 1800);
 
   // HOSO単独でも、PDを足しても、合計の営業工数換算量が能力を超えれば同じ市場の
@@ -106,7 +125,11 @@ test("4. allocateHeadcountAcrossMarkets: 市場別配分の合計は必ず実在
 // ---------------------------------------------------------------------
 // 5. ある市場の余剰能力は、暗黙には別の市場へ流用されない
 // ---------------------------------------------------------------------
-test("5. 会社×市場ごとに独立して制約が適用される（CN市場の余剰能力がUS市場の不足を補わない）", () => {
+test("5【legacy 市場別モデル】会社×市場ごとに独立して制約が適用される（CN市場の余剰能力がUS市場の不足を補わない）", () => {
+  // 【Phase 6C】Test16 の正式モデルは会社営業組織モデルへ切り替わったため、
+  // 「市場ごとに独立」という性質は legacy パラメータの性質として検証する。
+  // 正式モデル側の性質（会社全体で1回だけ能力を決める）は下の 5b で検証する。
+  const PARAMS = SALES_PARAMETERS_LEGACY_PER_MARKET;
   const plans: CompanySalesPlanEntry[] = [
     // CN市場: 余裕あり（能力に対して希望量が小さい）
     entry({ market: "CN", product: "hoso", desiredQuantity: hosoEqTons(100), salesForceHeadcount: 20 }),
@@ -123,27 +146,47 @@ test("5. 会社×市場ごとに独立して制約が適用される（CN市場�
   assert.ok(unwrapUnit(us.desiredQuantity) < 5000);
   // US市場の縮小後の量は、US市場自身の能力（CN市場の余剰を含まない）で決まる。
   const usCapacity = unwrapUnit(processingCapacity(1, PARAMS));
-  assert.ok(Math.abs(unwrapUnit(us.desiredQuantity) * 3 - usCapacity) < 1e-6, "US市場(VAP)の縮小後効果換算量は自市場の能力と一致するはず");
+  assert.ok(
+    // 対象はVAP1商品のみ → 許容誤差 0.005 × 3.0 = 0.015t。
+    Math.abs(unwrapUnit(us.desiredQuantity) * 3 - usCapacity) <= effortRoundingTolerance("vap"),
+    "US市場(VAP)の縮小後効果換算量は自市場の能力と一致するはず"
+  );
   // 調整記録にはUS市場のみが含まれ、CN市場は含まれない。
   assert.equal(adjustments.length, 1);
   assert.equal(adjustments[0].market, "US");
 });
 
+test("5b【正式モデル】営業能力は会社全体で決まり、市場へ需要比で配分される", () => {
+  const plans: CompanySalesPlanEntry[] = [
+    entry({ market: "CN", product: "hoso", desiredQuantity: hosoEqTons(100), salesForceHeadcount: 20 }),
+    entry({ market: "US", product: "vap", desiredQuantity: hosoEqTons(5000), salesForceHeadcount: 1 }),
+  ];
+  const { capacityByCompanyMarket } = applyMarketSalesEffortCapacity(plans, SALES_PARAMETERS_V1);
+  const model = SALES_PARAMETERS_V1.salesCapacityModel!;
+  const companyCapacity = companySalesOrganizationCapacity(21, model);
+  const total = [...capacityByCompanyMarket.values()].reduce((a, b) => a + b, 0);
+  assert.ok(Math.abs(total - companyCapacity) < 1e-6, "市場別能力の合計＝会社全体の能力");
+  // 需要（工数換算）の大きい US 側へ多く配分される（人数配分ではなく需要配分）。
+  assert.ok((capacityByCompanyMarket.get("C1::US") ?? 0) > (capacityByCompanyMarket.get("C1::CN") ?? 0));
+});
+
 // ---------------------------------------------------------------------
 // 6. 営業能力不足時、販売計画は適切に制限される（allocateMarketProduct経由の実際の成約まで）
 // ---------------------------------------------------------------------
-test("6. 営業工数換算能力が不足する場合、成約配分に渡る前にdesiredQuantityが縮小される", () => {
+test("6【legacy 市場別モデル】営業工数換算能力が不足する場合、成約配分に渡る前にdesiredQuantityが縮小される", () => {
+  const PARAMS = SALES_PARAMETERS_LEGACY_PER_MARKET;
   const plans: CompanySalesPlanEntry[] = [
     entry({ market: "CN", product: "hoso", desiredQuantity: hosoEqTons(2000), salesForceHeadcount: 2 }),
     entry({ market: "CN", product: "vap", desiredQuantity: hosoEqTons(2000), salesForceHeadcount: 2 }),
   ];
   const { adjustedPlans } = applyMarketSalesEffortCapacity(plans, PARAMS);
-  const capacity = unwrapUnit(processingCapacity(2, PARAMS)); // 200 + 4800*2/12 = 1000
+  const capacity = unwrapUnit(processingCapacity(2, PARAMS)); // baseline + max*2/(2+saturation)
   const totalEffortAfter = adjustedPlans.reduce((sum, p) => {
     const coef = p.product === "vap" ? 3 : p.product === "pd" ? 1.2 : 1;
     return sum + coef * unwrapUnit(p.desiredQuantity);
   }, 0);
-  assert.ok(totalEffortAfter <= capacity + 1e-6, "縮小後の効果換算合計が市場の能力を超えている");
+  // 対象はHOSOとVAPの2商品 → 許容誤差 0.005 × (1.0 + 3.0) = 0.020t。
+  assert.ok(totalEffortAfter <= capacity + effortRoundingTolerance("hoso", "vap"), "縮小後の効果換算合計が市場の能力を超えている");
   // 元の希望量よりは必ず縮小されている。
   for (const p of adjustedPlans) assert.ok(unwrapUnit(p.desiredQuantity) < 2000);
 });

@@ -67,6 +67,15 @@ export interface CompanySalesPlanEntry {
    *  既定パラメータでは成約結果へ一切影響しない。 */
   readonly salesBaseScore?: Score0to100;
   /**
+   * 【Test15新設】このentryの商品がVAPのときにのみ意味を持つ、会社のVAP能力合成
+   * 係数（0〜100、companyLab/premiumPolicy.tsのcalculateCompanyCapabilityCoefficient
+   * 由来。VAP商品開発スコア・VAP営業基盤・品質・納期信頼性の合成）。未接続時は
+   * 中立値。ウェイト（competitivenessWeights.vapCapability）が既定0のため、値の
+   * 有無に関わらず既定パラメータでは成約結果へ一切影響しない。product!=="vap"の
+   * entryでは、値が設定されていても寄与は構造的に常に0（allocation.ts参照）。
+   */
+  readonly vapCapabilityScore?: Score0to100;
+  /**
    * 承認済み取引枠・供給信認枠（外部から供給される任意の個社成約上限）。
    * 将来Phase（与信・取引先管理等）から接続される想定の外部入力で、未指定時は
    * SalesParameters.maximumSupplierShareに基づく上限（targetDemand×shareの下限）を
@@ -105,6 +114,9 @@ export interface CompetitivenessWeightBreakdown {
   readonly deliveryReliabilityContribution: number;
   /** 【SAI-5D】営業基盤のウェイト寄与分（既定ウェイト0のため既定では常に0）。 */
   readonly salesBaseContribution: number;
+  /** 【Test15新設】VAP能力合成係数のウェイト寄与分（既定ウェイト0のため既定では
+   *  常に0。かつproduct!=="vap"のentryでは常に0＝HOSO/PDには一切影響しない）。 */
+  readonly vapCapabilityContribution: number;
   /** clamp前の生の価格スコア（説明用、診断目的）。 */
   readonly rawPriceScore: number;
   /** clamp後の価格スコア（この値がmaximumPriceCompetitivenessに達していれば、追加値下げの効果はない）。 */
@@ -146,7 +158,11 @@ export interface MarketProductAllocationResult {
   /** このmarket×productの対象需要（Phase3市場結果からのアダプター導出値）。 */
   readonly targetDemand: HosoEqTons;
   readonly companies: readonly CompanyAllocationEntry[];
-  /** 5社以外（他産地供給者・非購入）に流れた需要。 */
+  /**
+   * 5社以外へ流れた需要。
+   * 【TIERED-MKT-P1D・正式定義】ゲームに登場しない他のベトナム企業＋購買見送り。
+   * 他産地供給者は含まない（他産地との競争は targetDemand 算出前に決着済み）。
+   */
   readonly externalOptionQuantity: HosoEqTons;
 }
 
@@ -259,6 +275,30 @@ export interface SalesQuarterInput {
    * （省略時は既存の世界一律商品構成比へフォールバックする。後方互換）。
    */
   readonly marketProductMix?: Readonly<Record<DemandMarketId, Readonly<Record<Product, number>>>>;
+  /**
+   * 【ENG-CROWDING-MARKDOWN-1】市場集中による価格下落（Crowding）の入力。
+   * **省略時は Crowding 層を一切通らず、既存挙動はビット単位で不変**（CRWD-14）。
+   * sales モジュールは生産・在庫・原料の正本を持たないため、physical supply
+   * スナップショットは呼び出し側（companyLab）が構築して渡す。
+   */
+  readonly crowding?: SalesCrowdingQuarterInput;
+}
+
+/**
+ * 【ENG-CROWDING-MARKDOWN-1】Crowding 層への四半期入力。
+ * 型の実体は sales/crowding.ts・sales/credibleOffer.ts 側に置き、
+ * ここでは循環 import を避けるため構造だけを参照する。
+ */
+export interface SalesCrowdingQuarterInput {
+  /** Crowding policy（既定は中立＝multiplier 恒等 1）。 */
+  readonly policy: import("./crowding").CrowdingPolicy;
+  /** 会社 × 商品 の物理供給スナップショット。 */
+  readonly physicalSupplies: readonly import("./credibleOffer").CompanyProductPhysicalSupply[];
+  /**
+   * 既存契約（未完了分の集計にのみ使う。**この層は既存契約を変更しない**）。
+   * 省略時は SalesState.contracts を使う。
+   */
+  readonly existingContracts?: readonly SalesContract[];
 }
 
 /** 1四半期分の成約計算・契約生成の記録。 */

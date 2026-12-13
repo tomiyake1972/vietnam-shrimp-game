@@ -20,6 +20,7 @@ import {
   attemptPayment,
   buildPaymentQueue,
   evaluateProposal,
+  hasActiveQualityControlEquipmentProjectForFactory,
   isActiveStatus,
   ProposalApprovalGate,
   validateResumeRequest,
@@ -147,7 +148,9 @@ test("受入確認CX-11: 分割払いが成功すると、支払額は必ずappr
 
 test("受入確認CX-12: 全案件種別で、テンプレートの予定支払比率の合計は1.0（提案評価が例外を投げない）", () => {
   for (const projectType of Object.keys(CAPEX_PARAMETERS_V1.templatesByType) as (keyof typeof CAPEX_PARAMETERS_V1.templatesByType)[]) {
-    const project = approve(0, 0, HEALTHY_GATE, proposal({ projectType }));
+    // 【Test15】pdMechanizationはtargetFactoryId必須（projectLifecycle.tsのバリデーション）。
+    const extra = projectType === "pdMechanization" ? { targetFactoryId: "F-TEST" } : {};
+    const project = approve(0, 0, HEALTHY_GATE, proposal({ projectType, ...extra }));
     const sum = project.paymentSchedule.reduce((s, st) => s + st.plannedRatio, 0);
     assert.ok(Math.abs(sum - 1) < 1e-6, `${projectType}: 予定支払比率合計 ${sum}`);
   }
@@ -255,4 +258,214 @@ test("受入確認CX-21: 承認された案件のfutureCapacityEffectはテン�
   const project = approve(0, 0, HEALTHY_GATE, proposal({ projectType: "vapLineExpansion" }));
   const template = CAPEX_PARAMETERS_V1.templatesByType.vapLineExpansion;
   assert.deepEqual(project.futureCapacityEffect, template.futureCapacityEffect);
+});
+
+// ---------------------------------------------------------------------
+// 8. PD省人化投資（pdMechanization、Test15新設）— targetFactoryId必須・
+//    Factory単位で高々1件までの制約
+// ---------------------------------------------------------------------
+
+test("受入確認CX-22: pdMechanization提案はtargetFactoryId未指定だと拒否される", () => {
+  const outcome = evaluateProposal("TEST", proposal({ projectType: "pdMechanization" }), 0, HEALTHY_GATE, CAPEX_PARAMETERS_V1, P1, "X-1", 1);
+  assert.ok("rejected" in outcome);
+  if ("rejected" in outcome) {
+    assert.ok(outcome.rejected.reasons.some((r) => r.includes("targetFactoryId")));
+  }
+});
+
+test("受入確認CX-23: pdMechanization提案はtargetFactoryIdを指定すれば承認され、承認後のCapitalProject.targetFactoryIdへスナップショットされる", () => {
+  const project = approve(0, 0, HEALTHY_GATE, proposal({ projectType: "pdMechanization", targetFactoryId: "F1" }));
+  assert.equal(project.targetFactoryId, "F1");
+  assert.equal(project.approvedBudgetUsd, 2_500_000);
+});
+
+test("受入確認CX-24: 同一Factoryを対象とする進行中のpdMechanization案件があるときは、新規提案がmechanizationGate経由で拒否される", () => {
+  const outcome = evaluateProposal(
+    "TEST",
+    proposal({ projectType: "pdMechanization", targetFactoryId: "F1" }),
+    0,
+    HEALTHY_GATE,
+    CAPEX_PARAMETERS_V1,
+    P1,
+    "X-2",
+    2,
+    undefined,
+    undefined,
+    { hasActiveProjectForSameFactory: true }
+  );
+  assert.ok("rejected" in outcome);
+  if ("rejected" in outcome) {
+    assert.ok(outcome.rejected.reasons.some((r) => r.includes("F1")));
+  }
+});
+
+test("受入確認CX-25: 別のFactoryを対象とするpdMechanization提案は、他Factoryの進行中案件の有無に影響されず承認される", () => {
+  const outcome = evaluateProposal(
+    "TEST",
+    proposal({ projectType: "pdMechanization", targetFactoryId: "F2" }),
+    0,
+    HEALTHY_GATE,
+    CAPEX_PARAMETERS_V1,
+    P1,
+    "X-3",
+    3,
+    undefined,
+    undefined,
+    { hasActiveProjectForSameFactory: false }
+  );
+  assert.ok("approved" in outcome);
+});
+
+// 【develop/v2統合・Phase2監査2-3】targetFactoryIdが実在しないFactoryを指す提案の
+// 防御的検証（実在しないFactory IDへの承認→支払だけ発生し効果が永久に発現しない、
+// という静かな不整合を防ぐ）。
+test("受入確認CX-26（Phase2監査2-3）: targetFactoryExists=falseのmechanizationGateを渡すと、実在しないFactoryIDへのpdMechanization提案は拒否される（例外は投げない）", () => {
+  assert.doesNotThrow(() => {
+    const outcome = evaluateProposal(
+      "TEST",
+      proposal({ projectType: "pdMechanization", targetFactoryId: "NOT-A-REAL-FACTORY" }),
+      0,
+      HEALTHY_GATE,
+      CAPEX_PARAMETERS_V1,
+      P1,
+      "X-4",
+      4,
+      undefined,
+      undefined,
+      { hasActiveProjectForSameFactory: false, targetFactoryExists: false }
+    );
+    assert.ok("rejected" in outcome);
+    if ("rejected" in outcome) {
+      assert.ok(outcome.rejected.reasons.some((r) => r.includes("存在しない")));
+    }
+  });
+});
+
+test("受入確認CX-27（Phase2監査2-3）: targetFactoryExists=trueのmechanizationGateを渡すと、実在するFactoryIDへの提案は通常どおり承認される", () => {
+  const outcome = evaluateProposal(
+    "TEST",
+    proposal({ projectType: "pdMechanization", targetFactoryId: "F1" }),
+    0,
+    HEALTHY_GATE,
+    CAPEX_PARAMETERS_V1,
+    P1,
+    "X-5",
+    5,
+    undefined,
+    undefined,
+    { hasActiveProjectForSameFactory: false, targetFactoryExists: true }
+  );
+  assert.ok("approved" in outcome);
+});
+
+test("受入確認CX-28（Phase2監査2-3・後方互換）: mechanizationGate.targetFactoryExistsを省略（未指定）した場合は、実在性チェックを行わず従来どおり承認される", () => {
+  const outcome = evaluateProposal(
+    "TEST",
+    proposal({ projectType: "pdMechanization", targetFactoryId: "ANY-ID-NOT-CHECKED" }),
+    0,
+    HEALTHY_GATE,
+    CAPEX_PARAMETERS_V1,
+    P1,
+    "X-6",
+    6,
+    undefined,
+    undefined,
+    { hasActiveProjectForSameFactory: false }
+  );
+  assert.ok("approved" in outcome, "targetFactoryExistsを省略した既存呼び出し元の挙動は変わらないはず（後方互換）");
+});
+
+// ---------------------------------------------------------------------
+// QI-I1最終化: qualityControlEquipmentの同一Factory重複投資ガード
+// ---------------------------------------------------------------------
+
+test("QI-I1最終化-A: 同一Factoryを対象とする進行中のqualityControlEquipment案件があるときは、新規提案がmechanizationGate経由で拒否される", () => {
+  const outcome = evaluateProposal(
+    "TEST",
+    proposal({ projectType: "qualityControlEquipment", targetFactoryId: "F1" }),
+    0,
+    HEALTHY_GATE,
+    CAPEX_PARAMETERS_V1,
+    P1,
+    "Q-1",
+    1,
+    undefined,
+    undefined,
+    { hasActiveProjectForSameFactory: true }
+  );
+  assert.ok("rejected" in outcome);
+  if ("rejected" in outcome) {
+    assert.ok(outcome.rejected.reasons.some((r) => r.includes("F1") && r.includes("品質管理設備")));
+  }
+});
+
+function qualityEquipmentProject(overrides: Partial<CapitalProject> = {}): CapitalProject {
+  return {
+    projectId: "Q-EXISTING",
+    companyId: "TEST",
+    projectType: "qualityControlEquipment",
+    approvedBudgetUsd: 1_200_000,
+    paymentSchedule: [{ stageIndex: 0, plannedRatio: 1 }],
+    completedPaymentStagesCount: 1,
+    cumulativePaidUsd: 1_200_000,
+    elapsedConstructionQuartersWithPayment: 1,
+    requiredConstructionQuarters: 1,
+    status: "underConstruction",
+    proposedPeriod: P1,
+    approvedPeriod: P1,
+    priority: 1,
+    targetFactoryId: "F1",
+    lastDiagnosticReasons: [],
+    ...overrides,
+  } as CapitalProject;
+}
+
+test("QI-I1最終化-B: 稼働中（status=completed）のqualityControlEquipment案件がある場合もhasActiveQualityControlEquipmentProjectForFactoryはtrueを返す（既存稼働中への重複投資も禁止）", () => {
+  const result = hasActiveQualityControlEquipmentProjectForFactory([qualityEquipmentProject({ status: "completed", completedPeriod: P1 })], "F1");
+  assert.equal(result, true, "稼働完了後（completed）の同一Factoryへの重複投資も禁止されるはず");
+});
+
+test("QI-I1最終化-B': 導入進行中（underConstruction/approved/suspended）のqualityControlEquipment案件がある場合もtrueを返す", () => {
+  for (const status of ["approved", "underConstruction", "suspended"] as const) {
+    const result = hasActiveQualityControlEquipmentProjectForFactory([qualityEquipmentProject({ status })], "F1");
+    assert.equal(result, true, `status=${status}のときもtrueのはず`);
+  }
+});
+
+test("QI-I1最終化: 取消済み（cancelled）のqualityControlEquipment案件は重複投資判定の対象にならない", () => {
+  const result = hasActiveQualityControlEquipmentProjectForFactory([qualityEquipmentProject({ status: "cancelled", cancelledPeriod: P1 })], "F1");
+  assert.equal(result, false, "取消済み案件は重複とみなさないはず（再投資を妨げない）");
+});
+
+test("QI-I1最終化: targetFactoryId省略済みの既存案件は、primaryFactoryId引数で補って比較される", () => {
+  const withOmittedTarget = hasActiveQualityControlEquipmentProjectForFactory(
+    [qualityEquipmentProject({ targetFactoryId: undefined, status: "completed", completedPeriod: P1 })],
+    "F1",
+    "F1"
+  );
+  assert.equal(withOmittedTarget, true, "targetFactoryId省略時はprimaryFactoryId基準で同一Factoryと判定されるはず");
+
+  const differentPrimary = hasActiveQualityControlEquipmentProjectForFactory(
+    [qualityEquipmentProject({ targetFactoryId: undefined, status: "completed", completedPeriod: P1 })],
+    "F2",
+    "F1"
+  );
+  assert.equal(differentPrimary, false, "primaryFactoryIdがF1・比較対象がF2なら重複ではないはず");
+});
+
+test("QI-I1最終化-C: 別のFactoryを対象とするqualityControlEquipment提案は、他Factoryの案件の有無に影響されず承認される", () => {
+  const outcome = evaluateProposal(
+    "TEST",
+    proposal({ projectType: "qualityControlEquipment", targetFactoryId: "F2" }),
+    0,
+    HEALTHY_GATE,
+    CAPEX_PARAMETERS_V1,
+    P1,
+    "Q-2",
+    2,
+    undefined,
+    undefined,
+    { hasActiveProjectForSameFactory: false }
+  );
+  assert.ok("approved" in outcome);
 });

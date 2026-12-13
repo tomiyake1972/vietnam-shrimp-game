@@ -15,8 +15,9 @@ import { HosoEqTons, Ratio, UsdPerHosoEqKg } from "../core/units";
 import { CountryId, DemandMarketId, MarketQuarterInput, MarketQuarterResult, Product } from "../market/types";
 import { MarketParameters } from "../market/parameters";
 import { DestinationMarketPriceCoefficientTable } from "../market/destinationPricingParameters";
-import { CompanySalesPlanEntry, SalesContract, SalesQuarterRecord } from "../sales/types";
+import { CompanySalesPlanEntry, SalesContract, SalesCrowdingQuarterInput, SalesQuarterRecord } from "../sales/types";
 import { SalesParameters } from "../sales/parameters";
+import type { CrowdingLayerResult } from "../sales/crowdingLayer";
 import {
   AquacultureHarvestResult,
   AquacultureStockingPlanEntry,
@@ -110,6 +111,12 @@ export interface TurnOrchestratorInput {
 
   /** 当該ターンのシナリオ由来の外部入力（疾病圧力等）。省略可。 */
   readonly scenarioVariables?: TurnScenarioVariables;
+  /**
+   * 【Test15 turn1導入ルール】国内買付で「この価格以上を提示した会社は競争配分より先に
+   * 個社の配分上限まで確定させる」参考価格。companyLab/runner.tsがturn1のみ設定する。
+   * 未指定なら従来どおり全社が競争配分になる（既存の呼び出し元は影響を受けない）。
+   */
+  readonly domesticPurchaseGuaranteedBidFloor?: UsdPerHosoEqKg;
 
   /** 会社別の販売計画（Phase4）。未提出の会社は含めない。 */
   readonly salesPlans: readonly CompanySalesPlanEntry[];
@@ -145,6 +152,15 @@ export interface TurnOrchestratorInput {
    * （省略時はsales側の既存の世界一律商品構成比へフォールバック。後方互換）。
    */
   readonly marketProductMix?: Readonly<Record<DemandMarketId, Readonly<Record<Product, number>>>>;
+
+  /**
+   * 【ENG-CROWDING-MARKDOWN-1】市場集中による価格下落（Crowding）の入力を
+   * sales/types.ts の SalesQuarterInput.crowding へそのまま渡すだけ。
+   * **省略時は Crowding 層を一切通らず、既存挙動はビット単位で不変**（CRWD-14）。
+   * physical supply スナップショットは companyLab 側で構築する
+   * （turn/ は生産・在庫の正本を持たないため、ここでは素通しに徹する）。
+   */
+  readonly crowding?: SalesCrowdingQuarterInput;
 
   /**
    * 決定論的乱数のシード（Phase1のHOSO価格ショック等に使う）。同じseed・同じ
@@ -208,6 +224,11 @@ export interface TurnOrchestratorResult {
 
   readonly salesRecord: SalesQuarterRecord;
   readonly contracts: readonly SalesContract[];
+  /**
+   * 【ENG-CROWDING-MARKDOWN-1】Crowding 診断（**永続化しない**。この戻り値としてのみ返す）。
+   * input.crowding を渡したときのみ設定される。
+   */
+  readonly crowdingDiagnostics?: CrowdingLayerResult;
 
   readonly rawMaterialRequirements: readonly RawMaterialRequirementEntry[];
   readonly domesticAllocation: DomesticPurchaseAllocationResult;

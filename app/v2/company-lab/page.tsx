@@ -37,13 +37,16 @@ import {
   initializeCompanyLab,
 } from "../../lib/v2/companyLab";
 import { buildDecisionInputFromDraft, buildInitialDraft, CompanyDecisionDraft } from "./decisionDraft";
+import { applyInitialDraftFeasibility, type InitialDraftAdjustment } from "./initialDraftFeasibility";
+import { buildOpeningInfo } from "./play/_lib/viewModel";
 import LabBanner from "./components/LabBanner";
 import ScenarioControls, { CompanyOption, ScenarioOption } from "./components/ScenarioControls";
-import DecisionEditor from "./components/DecisionEditor";
+import DecisionStudio from "./components/decisionStudio/DecisionStudio";
 import ResultsPanel from "./components/ResultsPanel";
 import MarketPanel from "./components/MarketPanel";
 import ComparisonPanel from "./components/ComparisonPanel";
 import QualityDashboardPanel from "./components/QualityDashboardPanel";
+import { buildPlayerCostProjection } from "../../lib/v2/companyLab/playerCostProjection";
 
 const DEFAULT_SEED = "company-lab-seed-001";
 const MAX_TURNS = 40;
@@ -72,8 +75,15 @@ function describeError(e: unknown): string {
   return "予期しないエラーが発生しました。";
 }
 
-/** プレイヤー操作会社の当四半期ドラフトを、自動方針の出力から再構築する（完了済みならnull）。 */
-function buildDraftForState(state: CompanyLabState, fixtures: readonly CompanyFixture[], playerCompanyId: string): CompanyDecisionDraft | null {
+/**
+ * プレイヤー操作会社の当四半期ドラフトを、自動方針の出力から再構築する（完了済みならnull）。
+ * 【テストプレイ指摘①の続き・2026-11】初期値を実行可能な範囲へ丸め、何を変えたかも返す。
+ */
+function buildDraftForState(
+  state: CompanyLabState,
+  fixtures: readonly CompanyFixture[],
+  playerCompanyId: string
+): { readonly draft: CompanyDecisionDraft; readonly adjustments: readonly InitialDraftAdjustment[] } | null {
   if (state.isComplete) return null;
   const fixture = fixtures.find((f) => f.companyId === playerCompanyId);
   if (!fixture) return null;
@@ -81,7 +91,16 @@ function buildDraftForState(state: CompanyLabState, fixtures: readonly CompanyFi
   const publicInfo = buildPublicMarketInfo(state);
   const autoDecision = generateAutoPolicyDecision(fixture, ownState, publicInfo, state.currentPeriod, state.scenarioState.currentTurn);
   // 【Phase 8D-4】ワーカー人数の出発点は、会社状態として保持されている前期末の総人数。
-  return buildInitialDraft(fixture, autoDecision, ownState.workforceState);
+  // 【Test15・develop/v2統合（Required fix 2）】生産計画・ワーカー配置の入力行は
+  // ownState.effectiveFactories（稼働開始済みの新設Factoryを含む実効Factory[]）を
+  // 基準に生成する。
+  // 【テストプレイ指摘①の続き・2026-11】人が編集する初期値を実行可能な範囲へ丸める。
+  const feasibility = applyInitialDraftFeasibility({
+    draft: buildInitialDraft(fixture, autoDecision, ownState.workforceState, ownState.effectiveFactories),
+    ownState,
+    period: state.currentPeriod,
+  });
+  return { draft: feasibility.draft, adjustments: feasibility.adjustments };
 }
 
 export default function CompanyLabPage() {
@@ -99,6 +118,14 @@ export default function CompanyLabPage() {
 
   // --- プレイヤー操作会社の当四半期・編集中ドラフト ---
   const [playerDraft, setPlayerDraft] = useState<CompanyDecisionDraft | null>(null);
+  /** 【テストプレイ指摘①の続き・2026-11】初期値を上限へ丸めた記録（画面で必ず示す）。 */
+  const [playerDraftAdjustments, setPlayerDraftAdjustments] = useState<readonly InitialDraftAdjustment[]>([]);
+  const applyBuiltDraft = (
+    built: { readonly draft: CompanyDecisionDraft; readonly adjustments: readonly InitialDraftAdjustment[] } | null
+  ): void => {
+    setPlayerDraft(built?.draft ?? null);
+    setPlayerDraftAdjustments(built?.adjustments ?? []);
+  };
 
   // --- 表示切替 ---
   const [viewMode, setViewMode] = useState<ViewMode>("self");
@@ -123,7 +150,7 @@ export default function CompanyLabPage() {
       setSelectedTurn(null);
       setViewMode("self");
       setActiveTab("decision");
-      setPlayerDraft(buildDraftForState(state, builtFixtures, draftPlayerCompanyId));
+      applyBuiltDraft(buildDraftForState(state, builtFixtures, draftPlayerCompanyId));
       setDashboardCompanyId(draftPlayerCompanyId);
     } catch (e) {
       setRunError(describeError(e));
@@ -147,7 +174,7 @@ export default function CompanyLabPage() {
       setLabState(nextState);
       setSelectedTurn(null);
       setRunError(null);
-      setPlayerDraft(buildDraftForState(nextState, fixtures, draftPlayerCompanyId));
+      applyBuiltDraft(buildDraftForState(nextState, fixtures, draftPlayerCompanyId));
     } catch (e) {
       setRunError(describeError(e));
     }
@@ -170,7 +197,7 @@ export default function CompanyLabPage() {
         setLabState(state);
         setSelectedTurn(null);
         setRunError(null);
-        setPlayerDraft(buildDraftForState(state, fixtures, draftPlayerCompanyId));
+        applyBuiltDraft(buildDraftForState(state, fixtures, draftPlayerCompanyId));
       } catch (e) {
         setRunError(describeError(e));
       }
@@ -184,6 +211,7 @@ export default function CompanyLabPage() {
     setRunError(null);
     setSelectedTurn(null);
     setPlayerDraft(null);
+    setPlayerDraftAdjustments([]);
     setViewMode("self");
     setActiveTab("decision");
     setDashboardCompanyId(COMPANY_OPTIONS[0].companyId);
@@ -211,6 +239,16 @@ export default function CompanyLabPage() {
 
   const playerFixture = fixtures?.find((f) => f.companyId === draftPlayerCompanyId);
   const ownStateForEditor = labState && playerFixture ? buildCompanyOwnState(labState, playerFixture) : undefined;
+  // 【Procurement Planning情報ブロック・Step 4】既存のbuildPublicMarketInfo（このファイルの
+  // handleStepOnce等が既に使っているpure function）をレンダー時にも呼ぶだけ。新しい計算はしない。
+  const publicInfoForEditor = labState ? buildPublicMarketInfo(labState) : undefined;
+  const turnForEditor = labState?.scenarioState.currentTurn;
+  // 【2026-11】INFO タブの「市場情報（原料・販売市場の初期条件）」は openingInfo が
+  // 渡らないと出ない。この画面にも渡して、参加者画面と同じ情報が見えるようにする。
+  const openingInfoForEditor =
+    labState && ownStateForEditor && publicInfoForEditor && turnForEditor !== undefined
+      ? buildOpeningInfo(ownStateForEditor, publicInfoForEditor, labState, turnForEditor)
+      : undefined;
   const playerSummary = displayedRecord?.companySummaries.find((s) => s.companyId === draftPlayerCompanyId);
   // 【Phase 8B-3】設備投資ポートフォリオ表示の「直近四半期の実際の支払額」参考情報用。
   // 選択中の表示四半期（displayedRecord）ではなく、常に「実際に最後に確定した四半期」を使う
@@ -220,6 +258,10 @@ export default function CompanyLabPage() {
   // 【Phase 8D-2】投資回収の「1トンあたり限界利益」を実績から求めるための直近確定四半期の財務結果。
   const lastQuarterFinancialResultForPlayer =
     latestHistoryRecord?.financialResults.find((r) => r.companyId === draftPlayerCompanyId) ?? null;
+  // 【配当Decision UI接続】直近確定四半期の配当結果（累積配当・却下理由の表示用）。
+  // dividendResultsは旧形式の保存には存在しないため任意（?.）で読む。
+  const lastQuarterDividendResultForPlayer =
+    latestHistoryRecord?.dividendResults?.find((r) => r.companyId === draftPlayerCompanyId) ?? null;
   // 【Phase 8B-3補足確認】前四半期に却下された新規投資案件（同時進行中案件数の上限超過等）。
   // エンジンは例外を投げず理由つきで却下結果を返すため、これを表示しないと「見送られたのに
   // 画面上は何も起きなかったように見える」という分かりにくさが残る（今回の確認で発見・修正）。
@@ -330,16 +372,22 @@ export default function CompanyLabPage() {
                   意思決定編集（{draftPlayerCompanyId} — {nameById.get(draftPlayerCompanyId) ?? draftPlayerCompanyId}）
                 </h2>
                 {playerFixture && ownStateForEditor && playerDraft ? (
-                  <DecisionEditor
+                  <DecisionStudio
                     fixture={playerFixture}
                     ownState={ownStateForEditor}
                     draft={playerDraft}
                     onChange={setPlayerDraft}
                     disabled={labState.isComplete}
                     period={labState.currentPeriod}
+                    costProjection={buildPlayerCostProjection(labState, labState.scenarioState.currentTurn)}
                     lastQuarterCapexEvents={lastQuarterCapexEventsForPlayer}
                     lastQuarterRejectedCapexProposals={lastQuarterRejectedCapexProposalsForPlayer}
                     lastQuarterFinancialResult={lastQuarterFinancialResultForPlayer}
+                    lastQuarterDividendResult={lastQuarterDividendResultForPlayer}
+                    publicInfo={publicInfoForEditor}
+                    openingInfo={openingInfoForEditor}
+                    turn={turnForEditor}
+                    initialDraftAdjustments={playerDraftAdjustments}
                   />
                 ) : (
                   <div className="text-sm text-gray-400">このシナリオはすでに完了しています。</div>

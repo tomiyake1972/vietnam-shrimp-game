@@ -128,8 +128,10 @@ import {
 } from "./dto/operationsDto";
 import { CompanyFixture } from "../../../../lib/v2/companyLab/types";
 import { ExportProcessingCapacity, buildExportProcessingCapacity } from "./dto/processingCapacityDto";
+import { lookupProductDevelopmentScore } from "../../../../lib/v2/companyLab/productDevelopmentState";
 import { CompanyProductionPlanEntry, WorkerAssignment } from "../../../../lib/v2/production/types";
 import { RawMaterialLot } from "../../../../lib/v2/rawMaterials/types";
+import { summarizeInventoryValuation } from "../../../../lib/v2/companyLab/adminExport/managementAccountingModel";
 import {
   ExportAllCompaniesDecisionInfo,
   ExportCompanyDecisionInfo,
@@ -274,6 +276,15 @@ export interface ExportBalanceSheet {
   readonly totalLiabilitiesAndEquity: number;
   /** 貸借差額（0近傍であること。整合性チェックはこの値を使う）。 */
   readonly balanceDifference: number;
+}
+
+/** 商品別の期末完成品在庫評価（原料費部分と加工費等部分に分解）。 */
+export interface ExportFinishedGoodsInventoryByProduct {
+  readonly product: string;
+  readonly quantityTons: number;
+  readonly rawMaterialCostUsd: number;
+  readonly processingAndOtherCostUsd: number;
+  readonly totalValueUsd: number;
 }
 
 export function buildExportBalanceSheet(bs: BalanceSheet): ExportBalanceSheet {
@@ -1069,6 +1080,8 @@ export interface CompanyExportPayload {
    * nullになる。値が無いことを0や推測値で埋めない方針のためnullを許容する。
    */
   readonly processingCapacity: ExportProcessingCapacity | null;
+  /** 【Test15新設】前四半期末までの自社VAP商品開発スコア（0〜100、中立50）。 */
+  readonly vapProductDevelopmentScore: number;
   /** §2 この会社の契約×完成品ロット単位の履行内訳。 */
   readonly contractFulfillmentUsage: readonly ExportContractFulfillmentUsage[];
   /** §3 この会社の市場別×商品別の販売計画。 */
@@ -1084,6 +1097,34 @@ export interface CompanyExportPayload {
   readonly operations: ExportOperationsSection;
   /** §6 この会社の提出意思決定とAI提案（他社の意思決定は含まない）。 */
   readonly decisionInfo: ExportCompanyDecisionInfo;
+  /**
+   * 【Test15管理会計】完成品原価台帳（四半期処理後のfinanceState）から集計した、
+   * 商品別の期末在庫評価。finance側の在庫評価ロジックをそのまま集計しただけで、
+   * Excel用の別原価ロジックではない。Σ(totalValueUsd) は
+   * financialResult.balanceSheet.finishedGoodsInventory と一致する。
+   * 台帳が取得できない呼び出し経路では空配列（0で埋めない）。
+   */
+  readonly finishedGoodsInventoryByProduct: readonly ExportFinishedGoodsInventoryByProduct[];
+}
+
+/**
+ * 【Test15管理会計】四半期処理後の完成品原価台帳から、対象会社の商品別期末在庫評価を作る。
+ * 台帳が存在しない（旧スナップショット等）場合は空配列を返し、値を捏造しない。
+ */
+export function buildExportFinishedGoodsInventoryByProduct(
+  entry: CompanyLabQuarterHistoryEntry,
+  companyId: CompanyId
+): readonly ExportFinishedGoodsInventoryByProduct[] {
+  const state = entry.postProcessingStateSnapshot?.financeState?.companies?.find((c) => c.companyId === companyId);
+  const ledger = state?.finishedGoodsCostLedger;
+  if (!ledger || ledger.length === 0) return [];
+  return summarizeInventoryValuation(ledger).map((v) => ({
+    product: v.product,
+    quantityTons: v.quantityTons,
+    rawMaterialCostUsd: v.rawMaterialCostUsd,
+    processingAndOtherCostUsd: v.processingAndOtherCostUsd,
+    totalValueUsd: v.totalValueUsd,
+  }));
 }
 
 /**
@@ -1157,14 +1198,21 @@ export function buildCompanyExportPayload(input: BuildCompanyExportPayloadInput)
             fixtures: input.fixtures,
             capexState: entry.postProcessingStateSnapshot.capexState,
             asOfPeriod: entry.postProcessingStateSnapshot.currentPeriod,
+            pdMechanizationState: entry.postProcessingStateSnapshot.pdMechanizationState,
+            // 【ENG-FAC-1 export consistency】画面・Standard AI・Run記録と同じlifecycle stateを渡す。
+            // 保存済みRunのpostProcessingStateSnapshotが既に保持しているため、schema追加は不要。
+            // この機能導入前のRunではキーが無くundefinedになり、Export内容は従来と完全に同一。
+            factoryLifecycleState: entry.postProcessingStateSnapshot.factoryLifecycleState,
             ...pickCompanyForecastInputs(entry, companyId),
           }),
+    vapProductDevelopmentScore: lookupProductDevelopmentScore(entry.postProcessingStateSnapshot.productDevelopmentState, companyId),
     contractFulfillmentUsage: buildExportContractFulfillmentUsageForCompany(entry, companyId),
     salesPlans: buildExportSalesPlansForCompany(entry, companyId),
     marketProductAllocations: buildExportMarketProductAllocations(entry, companyId),
     market: buildExportMarketResult(entry.record.marketResult),
     operations: buildExportOperationsSection(entry, companyId),
     decisionInfo: buildExportCompanyDecisionInfo(entry, companyId),
+    finishedGoodsInventoryByProduct: buildExportFinishedGoodsInventoryByProduct(entry, companyId),
   };
 }
 
@@ -1179,6 +1227,8 @@ export interface AllCompaniesExportCompanyEntry {
   readonly salesContracts: readonly ExportSalesContract[];
   /** 工場の加工能力（当期末時点の各能力＋現在追加中の能力）。fixtures未指定時はnull。 */
   readonly processingCapacity: ExportProcessingCapacity | null;
+  /** 【Test15新設】前四半期末までの自社VAP商品開発スコア（0〜100、中立50）。 */
+  readonly vapProductDevelopmentScore: number;
 }
 
 /**
@@ -1247,7 +1297,11 @@ export function buildAllCompaniesExportPayload(input: BuildAllCompaniesExportPay
                 fixtures: input.fixtures,
                 capexState: entry.postProcessingStateSnapshot.capexState,
                 asOfPeriod: entry.postProcessingStateSnapshot.currentPeriod,
+                pdMechanizationState: entry.postProcessingStateSnapshot.pdMechanizationState,
+                // 【ENG-FAC-1 export consistency】全社スコープも同じlifecycle stateを使う。
+                factoryLifecycleState: entry.postProcessingStateSnapshot.factoryLifecycleState,
               }),
+        vapProductDevelopmentScore: lookupProductDevelopmentScore(entry.postProcessingStateSnapshot.productDevelopmentState, companyId),
       };
     }),
     contractFulfillmentUsage: buildExportContractFulfillmentUsageAllCompanies(entry),

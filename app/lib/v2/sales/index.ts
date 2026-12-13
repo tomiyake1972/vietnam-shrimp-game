@@ -13,9 +13,35 @@
 
 export * from "./types";
 export * from "./parameters";
+export {
+  SALES_MODEL_IDS,
+  isSalesModelId,
+  salesModelDefinitionForId,
+  salesParametersForModelId,
+  UnknownSalesModelIdError,
+} from "./salesModels";
+export type { SalesModelId, SalesModelDefinition } from "./salesModels";
 export { deriveVietnamBasePrices, deriveVietnamMarketReferencePrices, deriveTargetDemand } from "./marketAdapter";
 export { salesCoverageScore, processingCapacity, validateSalesForceHeadcountBudget } from "./salesForce";
 export { computeCompetitivenessWeight, computeCompetitivenessBreakdown, allocateMarketProduct } from "./allocation";
+export {
+  allocateMarketProductTiered,
+  computeTierUtility,
+  resolveTierParameters,
+  resolveNonPriceSensitivities,
+  EXTERNAL_OPTION_PARTICIPANT_ID,
+} from "./tieredAllocation";
+export type {
+  TieredAllocationInput,
+  TieredAllocationOutput,
+  TieredAllocationDiagnostics,
+  TieredTierDiagnostics,
+  TieredCompanyTierDiagnostics,
+  TieredExternalTierDiagnostics,
+  TieredCompanyCapDiagnostics,
+  TieredBindingCap,
+  NonPriceSensitivities,
+} from "./tieredAllocation";
 export {
   salesEffortWeightedQuantity,
   computeMarketSalesEffort,

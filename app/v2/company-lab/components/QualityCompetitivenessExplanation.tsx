@@ -23,7 +23,7 @@ function ContributionBar(props: { readonly label: string; readonly value: number
     <div className="flex items-center gap-2">
       <span className="w-24 text-[10px] text-gray-500 shrink-0">{label}</span>
       <div className="flex-1 bg-gray-900/60 rounded h-2 overflow-hidden">
-        <div className="h-2 bg-teal-500/80" style={{ width: `${pct}%` }} />
+        <div className="h-2 bg-teal-500/80 text-white" style={{ width: `${pct}%` }} />
       </div>
       <span className="w-14 text-[10px] text-gray-400 text-right shrink-0">{value.toFixed(3)}</span>
     </div>
@@ -43,7 +43,7 @@ export default function QualityCompetitivenessExplanation(props: QualityCompetit
     <div className="bg-gray-800 rounded-2xl p-4 sm:p-5 space-y-4">
       <h3 className="text-base font-semibold text-gray-100">成約競争力の説明</h3>
       <p className="text-[11px] text-gray-500">
-        競争力ウェイトの内訳（価格・カバレッジ・顧客関係・品質・納期信頼性の5要素）は、成約配分計算（sales/allocation.ts）が実際に使った値をそのまま表示しています。UI側での再計算は行っていません。
+        競争力ウェイトの内訳（価格・カバレッジ・顧客関係・品質・納期信頼性の5要素）は、成約配分計算が実際に使った値をそのまま表示しています。画面側での再計算は行っていません。
       </p>
 
       {rows.map((r) => {

@@ -47,9 +47,21 @@ export function createCompanyLabRuntimeSnapshot(state: CompanyLabState): Company
     // のみ存在するoptional。undefinedのときはキー自体を含めない＝既存スナップ
     // ショットと同一形状）。
     ...(state.salesBaseState ? { salesBaseState: state.salesBaseState } : {}),
+    // 【Phase 6C】商業実績履歴（提出→成約の転換率観測用）。salesBaseStateと同じ
+    // 「値があるときだけキーを含める」方式で、既存スナップショットと同一形状を保つ。
+    ...(state.commercialHistoryState ? { commercialHistoryState: state.commercialHistoryState } : {}),
     ...(state.marketEvolutionState ? { marketEvolutionState: state.marketEvolutionState } : {}),
     // 【営業人員の追加採用・forward-port】会社別・営業人員総数。
     salesForceHiringState: state.salesForceHiringState,
+    // 【Test15】Factory単位PD稼働率・会社単位VAP商品開発スコア。undefinedのときは
+    // キー自体を含めない（既存スナップショットと同一形状。salesBaseStateと同じ方式）。
+    // 【ENG-FAC-1】Factory lifecycle決定ログ。決定が1件も無いRunではキー自体を
+    // 含めない（既存スナップショットと同一形状を保つ）。
+    ...(state.factoryLifecycleState && state.factoryLifecycleState.companies.length > 0
+      ? { factoryLifecycleState: state.factoryLifecycleState }
+      : {}),
+    ...(state.pdMechanizationState ? { pdMechanizationState: state.pdMechanizationState } : {}),
+    ...(state.productDevelopmentState ? { productDevelopmentState: state.productDevelopmentState } : {}),
     isComplete: state.isComplete,
   };
 }
@@ -109,6 +121,8 @@ export function restoreCompanyLabStateFromRuntimeSnapshot(
     // キーが存在しない → undefined（機能無効）として復元する。履歴からの再構築は
     // しない（機能フラグ無効のラボでは状態が存在しないことが正しい状態のため）。
     ...(snapshot.salesBaseState ? { salesBaseState: snapshot.salesBaseState } : {}),
+    // 【Phase 6C 後方互換】キー欠落＝履歴なし（学習しないだけで壊れない）。
+    ...(snapshot.commercialHistoryState ? { commercialHistoryState: snapshot.commercialHistoryState } : {}),
     // 【SAI-5E 後方互換】salesBaseStateと同じ方式（キー欠落=機能無効）。
     ...(snapshot.marketEvolutionState ? { marketEvolutionState: snapshot.marketEvolutionState } : {}),
     // 【営業人員の追加採用・forward-port 後方互換】この機能導入前に保存された
@@ -120,6 +134,18 @@ export function restoreCompanyLabStateFromRuntimeSnapshot(
     // のフォールバック（runner.ts buildCompanyOwnState・advanceCompanyLabQuarter）
     // が fixture.salesForceHeadcountTotal を使う。
     salesForceHiringState: snapshot.salesForceHiringState,
+    // 【Test15 後方互換】schemaVersion:1〜6のスナップショットにはpdMechanizationState・
+    // productDevelopmentStateキーが存在しない → undefinedとして復元する。
+    // 履歴からの再構築・推測値の捏造は行わない（呼び出し側が既定の初期値
+    // （initialPdUtilizationRatio(0.0)・中立値50）を使う設計のため、それで十分）。
+    // 【ENG-FAC-1 後方互換】この機能の導入前に保存されたスナップショットには
+    // factoryLifecycleState キーが存在しない → undefinedとして復元する。
+    // undefinedは「全工場OPERATING」と厳密に同義であり（決定ログが空なら
+    // resolveFactoryLifecycleStateAtは常にOPERATINGを返す）、履歴からの再構築も
+    // 推測値の捏造も不要である。
+    ...(snapshot.factoryLifecycleState ? { factoryLifecycleState: snapshot.factoryLifecycleState } : {}),
+    ...(snapshot.pdMechanizationState ? { pdMechanizationState: snapshot.pdMechanizationState } : {}),
+    ...(snapshot.productDevelopmentState ? { productDevelopmentState: snapshot.productDevelopmentState } : {}),
     history,
     isComplete: snapshot.isComplete,
   };

@@ -23,6 +23,7 @@ import { CompanyId } from "../sales/types";
 import { FinanceParameters } from "./parameters";
 import { amountFromPlainTonsAndUsdPerKg } from "./money";
 import { computeExistingAssetDepreciationUsd } from "./depreciation";
+import type { FactoryLifecycleAdjustment } from "../capex/factoryDisposal";
 import {
   AbsorptionVariableReconciliation,
   BalanceSheet,
@@ -188,6 +189,15 @@ export interface CompanyQuarterBusinessActuals {
    */
   readonly salesForceSeveranceCount?: number;
   readonly procurementHeadcount: number;
+  /**
+   * 【Test15新設】当期のVAP商品開発費（CompanyDecisionInput.vapProductDevelopmentSpendUsd
+   * をそのまま渡す。$0/$100,000/$250,000/$500,000の4段階）。全額を当期SG&Aへ
+   * 費用化し、当期のキャッシュフロー（sgaTotal経由）へも同額を計上する
+   * （資産計上・減価償却は一切行わない）。省略時は0（後方互換）。
+   * companyLab/productDevelopmentState.tsのスコア更新も同じ値を読む
+   * （唯一の情報源、companyLab/runner.ts参照）。
+   */
+  readonly vapProductDevelopmentSpendUsd?: number;
   /** 当期の国内原料購入額（当期の新規国内ロットのΣ数量×取得単価×1,000。当四半期に現金払い）。 */
   readonly domesticPurchasesUsd: number;
   /** 当期の輸入発注額（当期の新規輸入ロットのΣ数量×着地単価×1,000。買掛金計上→支払サイト後に決済）。 */
@@ -270,6 +280,15 @@ interface ProductionCostingResult {
   readonly unabsorbedManufacturingCost: number;
   /** うち固定費部分（利益差異調整の恒等式検証に使う）。 */
   readonly unabsorbedFixedPortion: number;
+  /**
+   * 【管理会計費用範囲是正】うち変動費部分のうち**変動労務費**（臨時ワーカー＋残業）。
+   * unabsorbedVariableUtilityPortion との合計が
+   * unabsorbedManufacturingCost − unabsorbedFixedPortion に厳密に一致する。
+   * 推測配分ではなく、未吸収額を確定させた元の計算値をそのまま分けて保持している。
+   */
+  readonly unabsorbedVariableLaborPortion: number;
+  /** 【管理会計費用範囲是正】うち変動費部分のうち**変動ユーティリティ費**。 */
+  readonly unabsorbedVariableUtilityPortion: number;
   /** 当期に完成品在庫へ配賦した固定製造費。 */
   readonly fixedAbsorbedIntoInventory: number;
   readonly manufacturing: ManufacturingCostBreakdown;
@@ -429,6 +448,23 @@ function computeProductionCosting(
   let qualityDiscardLoss = 0;
   let unabsorbedVariable = 0;
   let fixedAbsorbedIntoInventory = 0;
+  /**
+   * 【会計整合性修正】産出ゼロのバッチ（adjustedTons≈0）へ実際に配属されていた
+   * 常用労務費。"actual"モードのallocRegularLaborCostは数量シェアではなく
+   * 「そのバッチへ配属された人数×単価」で直接決まるため、そのバッチが1トンも
+   * 産出しなかった場合、この費用は在庫へも配賦されず、かつidleLaborCost
+   * （＝どのバッチにも配属されなかった人員の給与）にも含まれない。給与は現金で
+   * 支払われているのに損益にも資産にも現れず、貸借が合わなくなる。
+   * 発生した期の期間費用（未吸収製造費）として認識するためにここへ集計する。
+   */
+  let unabsorbedRegularLaborFromZeroOutputBatches = 0;
+  /**
+   * 【会計整合性修正】原料投入そのものがゼロだったバッチ（originalTons≈0）へ
+   * 配属されていた変動労務費（臨時ワーカー＋残業）。廃棄損は
+   * 「変動費単価×廃棄数量」で認識されるが、originalTons=0では変動費単価が
+   * 0になるため、この経路でも一切認識されない。上と同じ理由で期間費用とする。
+   */
+  let unabsorbedVariableFromZeroInputBatches = 0;
   const variableQualityCostByProduct = new Map<Product, number>();
   const addQualityCost = (product: Product, amount: number) => {
     variableQualityCostByProduct.set(product, (variableQualityCostByProduct.get(product) ?? 0) + amount);
@@ -437,9 +473,17 @@ function computeProductionCosting(
     addQualityCost(b.product, b.reworkTons * params.manufacturing.reworkCostUsdPerTon);
   }
 
+  // 【管理会計費用範囲是正】未吸収変動費の内訳（労務／ユーティリティ）。
+  // 管理会計側が「実際に当期費用化された未吸収変動費」だけを1回計上するために使う。
+  // どちらも下で unabsorbedVariable / unabsorbedVariableFromZeroInputBatches を
+  // 確定させているのと同じ計算値であり、新しい按分を持ち込んでいない。
+  let unabsorbedVariableLaborZeroOutput = 0;
+  let unabsorbedVariableUtilityZeroOutput = 0;
   if (totalOriginalTons <= QUANTITY_EPSILON) {
     // 実質生産ゼロ: 変動労務・変動ユーティリティも配賦先がないため期間費用とする。
     unabsorbedVariable = variableLaborTotal + utilityVariableCost;
+    unabsorbedVariableLaborZeroOutput = variableLaborTotal;
+    unabsorbedVariableUtilityZeroOutput = utilityVariableCost;
   }
 
   // --- バッチ別の配賦シェア ---
@@ -521,14 +565,43 @@ function computeProductionCosting(
         `品質調整後数量が正(${b.adjustedTons})なのに完成品ロットIDがないバッチです（原価の在庫振替先がありません）: ${b.batchId}`
       );
     } else {
-      // 全量廃棄バッチ（adjustedTons≈0）: 変動費は上のbatchDiscardLossで全額認識済み
-      // （variableUnit×discardTons = batchVariableTotal になる）。固定費は
-      // adjustedShare=0のため配賦されず、他バッチへ配賦されるか未配賦扱いになる。
+      // 産出ゼロのバッチ（adjustedTons≈0）。
+      //
+      // ・nonLaborFixed（工場固定費・固定ユーティリティ・減価償却）は adjustedShare=0 の
+      //   ため配賦されず、adjustedShareの合計が1になる他バッチへ自動的に配賦される
+      //   （取りこぼしは起きない）。
+      // ・常用労務費は "actual" モードでは数量シェアではなく実配属人数で決まるため、
+      //   ここで明示的に期間費用へ回さないと、支払済みなのにどこにも現れない。
+      unabsorbedRegularLaborFromZeroOutputBatches += allocRegularLaborCost;
+      // ・変動費（臨時ワーカー・残業・変動ユーティリティ・加工費・原料）は、
+      //   originalTons>0 なら batchDiscardLoss（変動費単価×廃棄数量＝全量）で認識済み。
+      //   originalTons≈0（そもそも原料を投入できなかった）の場合は変動費単価が0になり
+      //   廃棄損でも認識されないため、ここで期間費用へ回す。この場合の
+      //   batchVariableTotal は実質 allocVariableLabor（臨時＋残業）のみである。
+      if (b.originalTons <= QUANTITY_EPSILON) {
+        unabsorbedVariableFromZeroInputBatches += batchVariableTotal;
+      }
     }
   }
 
-  const unabsorbedFixedPortion = totalAdjustedTons <= QUANTITY_EPSILON ? fixedManufacturingTotal : 0;
-  const unabsorbedManufacturingCost = unabsorbedFixedPortion + unabsorbedVariable;
+  // 【会計整合性修正】未吸収製造費の確定。
+  //
+  // 会社全体で産出ゼロ／投入ゼロという退化ケースでは、従来どおり会社全体の合計額を
+  // そのまま期間費用にする（この経路の挙動は一切変更しない）。一方、一部のバッチだけが
+  // 産出ゼロだった場合は、そのバッチへ配属されていた労務費が従来はどこにも計上されずに
+  // 消えていた。上のループで集計した金額をここで期間費用として認識する。
+  // 両者は排他であり、二重計上は起きない。
+  const unabsorbedFixedPortion =
+    totalAdjustedTons <= QUANTITY_EPSILON ? fixedManufacturingTotal : unabsorbedRegularLaborFromZeroOutputBatches;
+  const unabsorbedVariablePortion = totalOriginalTons <= QUANTITY_EPSILON ? unabsorbedVariable : unabsorbedVariableFromZeroInputBatches;
+  const unabsorbedManufacturingCost = unabsorbedFixedPortion + unabsorbedVariablePortion;
+  // 【管理会計費用範囲是正】内訳も同じ排他分岐で確定する。
+  // 原料投入ゼロのバッチ由来分（unabsorbedVariableFromZeroInputBatches）は、
+  // そのバッチの batchVariableTotal が実質 allocVariableLabor（臨時＋残業）のみである
+  // （上の該当箇所のコメント参照）ため、全額を変動労務費として扱う。
+  const unabsorbedVariableLaborPortion =
+    totalOriginalTons <= QUANTITY_EPSILON ? unabsorbedVariableLaborZeroOutput : unabsorbedVariableFromZeroInputBatches;
+  const unabsorbedVariableUtilityPortion = totalOriginalTons <= QUANTITY_EPSILON ? unabsorbedVariableUtilityZeroOutput : 0;
 
   const manufacturing: ManufacturingCostBreakdown = {
     domesticRawMaterialCost: usd(rawDomestic),
@@ -559,6 +632,8 @@ function computeProductionCosting(
     reworkCost,
     unabsorbedManufacturingCost,
     unabsorbedFixedPortion,
+    unabsorbedVariableLaborPortion,
+    unabsorbedVariableUtilityPortion,
     fixedAbsorbedIntoInventory,
     manufacturing,
     discardTonsTotal,
@@ -681,7 +756,15 @@ export function closeFinancialQuarter(
   params: FinanceParameters,
   processingRateByProduct: Readonly<Record<Product, number>>,
   financing?: FinancingAdjustment,
-  capex?: CapexAdjustment
+  capex?: CapexAdjustment,
+  /**
+   * 【ENG-FAC-1】Factory lifecycle（Mothball / Sale）の会計効果。省略時は
+   * すべて0＝この機能の導入前と完全に同一の挙動になる（既存呼び出し元・
+   * 既存テストとの後方互換）。金額の算出はcapex/factoryDisposal.tsが行い、
+   * ここでは既存の費用区分・既存の投資CF・既存のPPE勘定へ合流させるだけで、
+   * 新しいCash経路は作らない（実装指示§10）。
+   */
+  factoryLifecycle?: FactoryLifecycleAdjustment
 ): QuarterCloseOutput {
   if (prev.companyId !== actuals.companyId) {
     throw new FinanceValidationError(`財務状態と実績データの会社IDが一致しません: ${prev.companyId} vs ${actuals.companyId}`);
@@ -697,9 +780,13 @@ export function closeFinancialQuarter(
   // 振替がfixedAssetsGrossへ加算する額と、この除外額が恒等的に相殺するため）。
   // これを既存資産2区分の配分基準額として使う（新規完成設備の減価償却が既存資産
   // 側の計算に混入しないことの構造的な保証。types.tsのCapexAdjustmentコメント参照）。
+  // 【ENG-FAC-1】当四半期に売却完了した初期工場のlegacy取得原価は、この四半期から
+  // 既に減価償却の対象外である（実装指示§12「SOLD: depreciationなし」）。
+  // capex帰属分は capex.nonDepreciatingCapexGrossAtPeriodStartUsd 側の除外で扱われる。
+  const disposalLegacyGrossRemovedUsd = factoryLifecycle?.disposalLegacyGrossRemovedUsd ?? 0;
   const existingAssetOpeningGrossUsd = capex
-    ? Math.max(0, (prev.fixedAssetsGross as number) - capex.nonDepreciatingCapexGrossAtPeriodStartUsd)
-    : (prev.fixedAssetsGross as number);
+    ? Math.max(0, (prev.fixedAssetsGross as number) - capex.nonDepreciatingCapexGrossAtPeriodStartUsd - disposalLegacyGrossRemovedUsd)
+    : Math.max(0, (prev.fixedAssetsGross as number) - disposalLegacyGrossRemovedUsd);
   const fixedAssetsNetBefore = (prev.fixedAssetsGross as number) - (prev.accumulatedDepreciation as number);
   // 【重要】ゲーム開始四半期はどのシナリオでも共通の定数（scenario/scenarioEngine.ts
   // のturnToPeriod(1)が常に2015Q1を返す。core/period.tsのINITIAL_PERIOD_V2と同一）。
@@ -936,6 +1023,11 @@ export function closeFinancialQuarter(
   // computeProductionCosting/costing.manufacturing側には存在しない独立の
   // 現金支出項目として直接ここへ加算する。
   const capexMaintenanceCostUsd = capex ? capex.capexMaintenanceCostUsd : 0;
+  // 【ENG-FAC-1】休止・売却待ち工場の維持費と再稼働コスト。capexMaintenanceCostと
+  // 同じ扱い（在庫へ吸収せず、当期の期間費用かつ現金支出）。
+  const factoryLifecycleCarryingCostUsd = factoryLifecycle
+    ? factoryLifecycle.mothballCarryingCostUsd + factoryLifecycle.salePendingHoldingCostUsd + factoryLifecycle.reactivationCostUsd
+    : 0;
 
   const salesForceCost = actuals.salesForceHeadcount * params.sellingGeneralAdmin.salesForceSalaryUsdPerQuarter;
   // 【営業人員の減員・退職金・forward-port続き】減員を決定した当期に、1人あたり
@@ -948,7 +1040,13 @@ export function closeFinancialQuarter(
   const procurementCost = actuals.procurementHeadcount * params.sellingGeneralAdmin.procurementSalaryUsdPerQuarter;
   const adminFixed = params.sellingGeneralAdmin.adminFixedUsdPerQuarter;
   const sellingLogistics = soldTonsTotal * params.sellingGeneralAdmin.sellingLogisticsUsdPerTon;
-  const sgaTotal = salesForceCost + salesForceSeveranceCost + procurementCost + adminFixed + sellingLogistics;
+  // 【Test15新設】VAP商品開発費は全額を当期SG&Aへ費用化する（資産計上・減価償却
+  // なし）。actuals.vapProductDevelopmentSpendUsdは、意思決定側のCompanyDecisionInput.
+  // vapProductDevelopmentSpendUsdをそのまま渡した値（companyLab/runner.ts参照。
+  // companyLab/productDevelopmentState.tsのスコア更新と同一の値＝唯一の情報源）。
+  const vapProductDevelopmentSpendUsd = actuals.vapProductDevelopmentSpendUsd ?? 0;
+  const sgaTotal =
+    salesForceCost + salesForceSeveranceCost + procurementCost + adminFixed + sellingLogistics + vapProductDevelopmentSpendUsd;
 
   // 【Phase 8B-1】financingが指定されれば融資ポートフォリオ由来の実発生利息を使う。
   // 省略時はPhase 8Aの簡易計算（既存借入残高×固定利率）のまま（後方互換）。
@@ -983,6 +1081,7 @@ export function closeFinancialQuarter(
     unabsorbedFixedManufacturingCost: usd(costing.unabsorbedManufacturingCost),
     idleLaborCost: usd(idleLaborCost),
     capexMaintenanceCost: usd(capexMaintenanceCostUsd),
+    factoryLifecycleCarryingCost: usd(factoryLifecycleCarryingCostUsd),
   };
   const totalCostOfSales =
     cogsRawMaterial +
@@ -994,10 +1093,13 @@ export function closeFinancialQuarter(
     discardLossTotal +
     costing.unabsorbedManufacturingCost +
     idleLaborCost +
-    capexMaintenanceCostUsd;
+    capexMaintenanceCostUsd +
+    factoryLifecycleCarryingCostUsd;
   const grossProfit = netRevenue - totalCostOfSales;
   const operatingProfit = grossProfit - sgaTotal;
-  const profitBeforeTax = operatingProfit - interestExpense;
+  // 【ENG-FAC-1】固定資産売却損益は営業外損益として営業利益の下に置く（実装指示§10）。
+  const assetDisposalGainLoss = factoryLifecycle?.disposalGainLossUsd ?? 0;
+  const profitBeforeTax = operatingProfit + assetDisposalGainLoss - interestExpense;
   const incomeTax = Math.max(0, profitBeforeTax) * params.finance.incomeTaxRate;
   const netIncome = profitBeforeTax - incomeTax;
 
@@ -1012,6 +1114,7 @@ export function closeFinancialQuarter(
     grossProfit: usd(grossProfit),
     sellingGeneralAdmin: usd(sgaTotal),
     operatingProfit: usd(operatingProfit),
+    assetDisposalGainLoss: usd(assetDisposalGainLoss),
     interestExpense: usd(interestExpense),
     profitBeforeTax: usd(profitBeforeTax),
     incomeTax: usd(incomeTax),
@@ -1063,7 +1166,8 @@ export function closeFinancialQuarter(
   // 【Phase 8B-2B】稼働中capex資産の固定保守費は、発生と同時に全額現金支出される
   // 独立の製造関連キャッシュアウトとして加算する（営業CF区分。実装指示§5
   // 「営業CF...へ接続」）。
-  const paymentsForManufacturing = laborCashTotal + processingCashTotal + utilityCashTotal + factoryFixedCashTotal + capexMaintenanceCostUsd;
+  const paymentsForManufacturing =
+    laborCashTotal + processingCashTotal + utilityCashTotal + factoryFixedCashTotal + capexMaintenanceCostUsd + factoryLifecycleCarryingCostUsd;
   // 利息は発生額(interestExpense)ではなく実際の現金支払額(interestPaidCash)を減算する
   // （financing省略時はinterestPaidCash===interestExpenseのためPhase 8Aと同一）。
   const operatingCashFlow =
@@ -1072,7 +1176,8 @@ export function closeFinancialQuarter(
   // capexPaymentCashUsd=0のとき"-0"（負のゼロ）にならないよう正規化する（-0===0だが、
   // deepEqual等の厳密比較・CLI表示で"-0"となる紛らしさを避けるための数値衛生上の措置。
   // 会計上の意味は一切変えない）。
-  const investingCashFlowRaw = capex ? -capex.capexPaymentCashUsd : 0;
+  // 【ENG-FAC-1】工場売却代金は既存の投資CFへ合流させる（新しいCash経路を作らない）。
+  const investingCashFlowRaw = (capex ? -capex.capexPaymentCashUsd : 0) + (factoryLifecycle?.disposalProceedsUsd ?? 0);
   const investingCashFlow = investingCashFlowRaw === 0 ? 0 : investingCashFlowRaw;
   // 【Phase 8B-1】financing指定時は借入実行(+)・元本返済(-)の純額。省略時は0（Phase 8A同一）。
   const financingCashFlow = financing ? financing.loanDrawUsd - financing.principalRepaymentCashUsd : 0;
@@ -1084,12 +1189,28 @@ export function closeFinancialQuarter(
   const arEnd = remainingReceivables.reduce((s, r) => s + (r.amount as number), 0) + newReceivables.reduce((s, r) => s + (r.amount as number), 0);
   const apEnd = remainingPayables.reduce((s, p) => s + (p.amount as number), 0) + newPayables.reduce((s, p) => s + (p.amount as number), 0);
   const finishedGoodsInventoryEnd = nextLedger.reduce((s, e) => s + e.remainingQuantity * totalUnitCostPerTon(e.unitCost), 0);
-  const accumulatedDepreciationEnd = (prev.accumulatedDepreciation as number) + depreciationUsd;
+  // 【ENG-FAC-1・実装指示§11】売却完了工場のGross PPE・減価償却累計額を除却する。
+  // 会社BSが最終SSoTであるため、除却額が会社BSの残高を超えないようクランプする
+  // （簿価射影側でもクランプ済みだが、二重の安全網として明示する）。
+  const disposalGrossRemovedUsd = Math.min(factoryLifecycle?.disposalGrossPpeRemovedUsd ?? 0, prev.fixedAssetsGross as number);
+  const disposalAccumDepRemovedUsd = Math.min(
+    factoryLifecycle?.disposalAccumulatedDepreciationRemovedUsd ?? 0,
+    prev.accumulatedDepreciation as number
+  );
+  const accumulatedDepreciationEnd = Math.max(0, (prev.accumulatedDepreciation as number) + depreciationUsd - disposalAccumDepRemovedUsd);
   // 【Phase 8B-2A】capex指定時は当期完成振替分をfixedAssetsGrossへ加算する。省略時はprevから不変（Phase 8A/8B-1同一）。
-  const fixedAssetsGrossEnd = (prev.fixedAssetsGross as number) + (capex ? capex.completedProjectsTransferUsd : 0);
+  const fixedAssetsGrossEnd = Math.max(
+    0,
+    (prev.fixedAssetsGross as number) + (capex ? capex.completedProjectsTransferUsd : 0) - disposalGrossRemovedUsd
+  );
   const fixedAssetsNet = fixedAssetsGrossEnd - accumulatedDepreciationEnd;
   const constructionInProgressEnd = capex ? capex.endingConstructionInProgressUsd : 0;
   const retainedEarningsEnd = (prev.retainedEarnings as number) + netIncome;
+  // 【Phase DIV-1追加・実装指示§5・§6】distributableEarningsは、retainedEarningsと
+  // 同じロールフォワード式（前期値+当期純利益）を使うが、game-start時点の初期残差を
+  // 含まない別カウンタ（配当実行時にのみ減額される。減額自体はrunner.ts側でprevへ
+  // 事前適用されるため、ここでは通常のロールフォワードのみを行う）。
+  const distributableEarningsEnd = (prev.distributableEarnings as number) + netIncome;
 
   // 【Phase 8B-1】financing指定時は融資ポートフォリオ由来の期末残高を使う。省略時はprevから不変（Phase 8A同一）。
   const endingShortTermLoans = financing ? financing.endingShortTermLoansUsd : (prev.shortTermLoans as number);
@@ -1190,22 +1311,66 @@ export function closeFinancialQuarter(
 
   // --- 管理会計: 限界利益レポート ---
   const variableRawMaterialCost = cogsRawMaterial;
+  /**
+   * 【管理会計費用範囲是正】当期に費用化された未吸収変動製造費。
+   *
+   * 旧実装は「zeroProductionVariable > 0 なら当四半期の
+   * temporaryWorkerCost / overtimeCost / utilityVariableCost を**全額**加算する」
+   * という all-or-nothing 処理であり、実際に費用化された未吸収額と一致しなかった。
+   * その結果、生産がほぼゼロの四半期で totalVariableCost が過大になり、
+   *   profitDifference = 期末在庫固定費 − 期首在庫固定費
+   * が成立しなくなっていた（実測: DS1 seed cf-seed-b Turn8 MASS で 697,523.67 USD、
+   * cf-seed-a Turn8 MASS で 664,923.38 USD）。
+   *
+   * ここでは costing 側が確定させた実額（unabsorbedVariableLaborPortion /
+   * unabsorbedVariableUtilityPortion）をそのまま1回だけ計上する。両者の合計は
+   * zeroProductionVariable に厳密に一致し、新しい按分は導入していない。
+   * 財務会計側（unabsorbedManufacturingCost・PL・BS・CF・在庫評価）は変更しない。
+   */
   const zeroProductionVariable = costing.unabsorbedManufacturingCost - costing.unabsorbedFixedPortion;
-  const variableProcessingCost = cogsProcessing + (zeroProductionVariable > 0 ? costing.manufacturing.utilityVariableCost as number : 0);
-  const variableLaborCost = cogsLaborVariable + (zeroProductionVariable > 0 ? (costing.manufacturing.temporaryWorkerCost as number) + (costing.manufacturing.overtimeCost as number) : 0);
+  const variableProcessingCost = cogsProcessing + costing.unabsorbedVariableUtilityPortion;
+  const variableLaborCost = cogsLaborVariable + costing.unabsorbedVariableLaborPortion;
   const variableQualityCost = costing.reworkCost + costing.qualityDiscardLoss + rawMaterialExpiryLoss + finishedGoodsWriteOffVariable;
-  const variableSellingCost = sellingLogistics;
+  /**
+   * 【管理会計費用範囲是正】営業人員の退職金は既存 costRecords の意味
+   * （account="salesForceSeverance" / behavior="variable" /
+   *   shortTermReducibility="reducible"）を優先し、**変動販売費**として含める。
+   * 固定人件費（fixedPersonnelCost）へは入れない。costRecords の分類は変更しない。
+   * 商品へ帰属できない全社費用のため、commonVariableCost にも同額を含める。
+   */
+  const variableSellingCost = sellingLogistics + salesForceSeveranceCost;
   const totalVariableCost = variableRawMaterialCost + variableProcessingCost + variableLaborCost + variableQualityCost + variableSellingCost;
   const contributionMarginValue = netRevenue - totalVariableCost;
   const contributionMarginRatio = netRevenue > QUANTITY_EPSILON ? contributionMarginValue / netRevenue : undefined;
 
+  /**
+   * 【管理会計費用範囲是正】期間固定製造費。
+   *
+   * regularLaborCost は productiveRegularLaborCost と idleLaborCost の合計であり
+   * （実測で一致を確認）、idleLaborCost をここへ別途加算すると二重計上になる。
+   * したがって idleLaborCost は加算しない。
+   *
+   * 一方、capexMaintenanceCost（稼働中capex資産の固定保守費）と
+   * factoryLifecycleCarryingCost（休止・売却待ち工場の維持費＋再稼働費）は、
+   * 完成品原価・単位原価台帳・在庫へ一切吸収されず当期に全額費用化される
+   * 期間固定製造費でありながら、従来 totalFixedCost に含まれていなかった。
+   * これが profitDifference の残差の主因だったため、ここへ含める。
+   * factoryLifecycleCarryingCost は現行の集約額をそのまま使い、
+   * reactivationCostUsd の指数化は行わない。
+   */
   const fixedManufacturingCost =
     (costing.manufacturing.regularLaborCost as number) +
     (costing.manufacturing.factoryFixedCost as number) +
     (costing.manufacturing.utilityFixedCost as number) +
-    depreciationUsd;
+    depreciationUsd +
+    capexMaintenanceCostUsd +
+    factoryLifecycleCarryingCostUsd;
   const fixedPersonnelCost = salesForceCost + procurementCost;
-  const fixedSellingAdminCost = adminFixed;
+  /**
+   * 【管理会計費用範囲是正】VAP商品開発費は会社が当期に裁量で決める期間固定販管費。
+   * 数量にも売上にも比例せず、在庫へも吸収されないため fixedSellingAdminCost へ含める。
+   */
+  const fixedSellingAdminCost = adminFixed + vapProductDevelopmentSpendUsd;
   const totalFixedCost = fixedManufacturingCost + fixedPersonnelCost + fixedSellingAdminCost;
   const managementOperatingProfit = contributionMarginValue - totalFixedCost;
 
@@ -1261,12 +1426,35 @@ export function closeFinancialQuarter(
   // 商品別へ帰属できない共通変動費: 全量廃棄バッチ以外にも、商品へ帰属済みの
   // 品質費（rework+qualityDiscard、商品別Mapに帰属済み）を除いた残り。
   // = 原料期限切れ廃棄損 + 完成品在庫廃棄損の変動部分 + 生産ゼロ時の未配賦変動費。
-  const commonVariableCost = rawMaterialExpiryLoss + finishedGoodsWriteOffVariable + Math.max(0, zeroProductionVariable);
+  // 【管理会計費用範囲是正】未吸収変動費は実額（= zeroProductionVariable）で
+  // totalVariableCost へ入るようになったため、ここも同じ実額を使う（従来どおり）。
+  // 営業人員退職金は商品へ帰属できない変動販売費のためここへ含める。
+  // これにより Σ(商品別限界利益) = 全社限界利益 + commonVariableCost が
+  // 生産ゼロ四半期・退職金発生四半期でも成立する。
+  const commonVariableCost =
+    rawMaterialExpiryLoss + finishedGoodsWriteOffVariable + Math.max(0, zeroProductionVariable) + salesForceSeveranceCost;
 
   // 【商品別固定費配賦】商品別へ配賦済みの直接固定費合計。totalFixedCostから
-  // これを差し引いた残りがcommonFixedCost（= idleLaborCost（遊休労務費。常に
-  // どの商品にも配賦しない）＋fixedPersonnelCost（営業・調達人件費）＋
-  // fixedSellingAdminCost（一般管理固定費）と恒等的に一致する）。
+  // これを差し引いた残りがcommonFixedCostである。
+  //
+  // computeManagementAccountingProductFixedCostAllocation が商品別へ直接配賦
+  // するのは productiveRegularLaborCost ＋ factoryFixedCost ＋ utilityFixedCost
+  // ＋ depreciationCost のみ。したがって当期に配賦が成立する四半期では
+  // commonFixedCost は恒等的に次の合計と一致する。
+  //   (a) idleLaborCost
+  //       （遊休労務費。regularLaborCost のうち productive 分を除いた未配賦分。
+  //         常にどの商品にも配賦しない）
+  //   (b) capexMaintenanceCost（設備維持費。fixedManufacturingCost に含めるが
+  //       商品別直接固定費へは配賦しない）
+  //   (c) factoryLifecycleCarryingCost（工場ライフサイクル保有費。同上）
+  //   (d) fixedPersonnelCost（営業・調達人件費）
+  //   (e) fixedSellingAdminCost（adminFixed ＋ vapProductDevelopmentSpendUsd）
+  // すなわち fixedManufacturingCost のうち商品別直接固定費へ配賦されない部分
+  // （idleLaborCost・capexMaintenanceCost・factoryLifecycleCarryingCost）は
+  // すべて commonFixedCost 側へ残る。
+  //
+  // ゼロ生産四半期（totalAdjustedTons ≤ ε）は配賦自体が成立せず
+  // totalDirectFixedCostAllocated = 0 となるため commonFixedCost = totalFixedCost。
   const totalDirectFixedCostAllocated = [...managementAccountingDirectFixedCostByProduct.values()].reduce((s, v) => s + v, 0);
 
   const contributionMargin: ContributionMarginReport = {
@@ -1352,6 +1540,7 @@ export function closeFinancialQuarter(
     otherLiabilities: prev.otherLiabilities,
     capitalStock: prev.capitalStock,
     retainedEarnings: usd(retainedEarningsEnd),
+    distributableEarnings: usd(distributableEarningsEnd),
     finishedGoodsCostLedger: nextLedger,
   };
 

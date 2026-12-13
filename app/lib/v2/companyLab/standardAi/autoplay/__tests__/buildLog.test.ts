@@ -39,7 +39,16 @@ test("buildAutoplayCaseLogs: 事前希望案（salesQuantityTraceのdesiredQuant
   const constrained = log.salesQuantityTrace.filter((t) => t.desiredQuantityBeforeEffortConstraint > t.finalPlannedQuantity + EPSILON);
   assert.ok(constrained.length > 0, "営業工数制約により希望>最終となったエントリが1件も見つからない（標準候補は営業人員不足を想定しているはず）");
   for (const t of log.salesQuantityTrace) {
-    assert.ok(t.finalPlannedQuantity <= t.desiredQuantityBeforeEffortConstraint + EPSILON, `最終計画数量が希望数量を上回っている: ${JSON.stringify(t)}`);
+    // 【許容誤差の根拠】finalPlannedQuantityはroundHosoEqTons（小数第2位への丸め）を
+    // 通った値、desiredQuantityBeforeEffortConstraintは丸め前の値である。
+    // 営業工数制約が効いていない行（scaleFactor=1）では両者は同じ量を指すため、
+    // 丸め上振れの半ULP（0.005）だけ最終側が大きくなり得る。制約が効いた行では
+    // 差はこれより桁違いに大きいので、この許容幅でテストの意味は弱まらない。
+    const HOSO_EQ_TONS_ROUNDING_HALF_ULP = 0.005;
+    assert.ok(
+      t.finalPlannedQuantity <= t.desiredQuantityBeforeEffortConstraint + HOSO_EQ_TONS_ROUNDING_HALF_ULP,
+      `最終計画数量が希望数量を上回っている: ${JSON.stringify(t)}`
+    );
   }
 });
 
@@ -164,6 +173,12 @@ test("buildAutoplayCaseLogs: 四半期結果ログのsalesQuantityByProductは�
 });
 
 test("buildAutoplayCaseLogs: paymentDefaultが発生した後の四半期でも、ログが欠落しない（8Qぶん全turnのログが揃う）", () => {
+  // 【Test15統合branchでの競合解決】このテストは、develop/v2側（SAI-6.4・能力認識
+  // 監査Phase 3）とTest15 preflight calibration側（商品別労働集約度の導入）の双方で
+  // 「経済パラメータが変わってpaymentDefaultが自然発生しなくなった」という同じ理由の
+  // 修正を独立に受けていた。どちらの経緯も失わないよう両方のコメントを残し、seedリスト
+  // は双方の和集合とする（salesForceHeadcountOverride=600 も維持する）。
+  //
   // 【SAI-6.4での訂正】旧テストは"baseline"標準候補の既定パラメータのまま、複数seedを
   // 総当たりしてpaymentDefaultが自然発生するケースを探していた。これはSAI-6.4修正前の
   // 生産計画バグ（工場能力起点の理論希望量desiredByProductをそのまま生産へ流していた
@@ -179,7 +194,31 @@ test("buildAutoplayCaseLogs: paymentDefaultが発生した後の四半期でも�
   // 営業人員の固定費を実需に対し過大にするだけで、標準AIの意思決定ロジック自体は
   // 一切変更しない）を用いて、確実にdefaultへ至る人工的な資金圧迫シナリオを作り、
   // ログ組み立ての健全性だけを検証する。
-  const seeds = ["sai3a-002", ...Array.from({ length: 8 }, (_, i) => `sai3a-test-default-${i}`)];
+  //
+  // 【2026-08-02・能力認識監査Phase 3での再訂正】overrideを400から600へ引き上げた。
+  // Phase 3の生産能力認識修正（名目capacityではなく実効・共有ボトルネック考慮後の
+  // binding capacityを生産計画の上限に使うよう修正）により、生産計画・原料調達量が
+  // 従来より小さくなり、400では9seed中0件しかdefaultへ至らなくなった（過大調達による
+  // 資金枯渇という副作用がさらに減った、というPhase 3の意図どおりの効果であり、本テスト
+  // にとってはリグレッションではない）。600以上では9seed全てで確実にdefaultへ至ることを
+  // 実測で確認した上で600へ更新した。
+  //
+  // 【Test15追記】商品別労働集約度係数（HOSO:PD:VAP=1.0:1.2:3.0）の導入により
+  // 会社の財務トラジェクトリが変化し、従来のseedリスト（sai3a-002等）では
+  // 8四半期以内にpaymentDefaultへ至らなくなった。同じ検証意図（defaultが
+  // 発生した後もログが欠落しないこと）を保つため、新しい経済パラメータの下で
+  // BAL単独・8四半期・baselineシナリオでpaymentDefaultが確認できるseedを
+  // 総当たりで探し直した（test15-bal-scan-181, test15-bal-scan-754）。
+  //
+  // seedリストは双方の和集合。どのseedでdefaultへ至るかはパラメータ次第で変わるが、
+  // 「少なくとも1件で発生を確認できればよい」という検証構造なので、候補を残して
+  // おくこと自体に害はなく、将来の再校正への耐性が上がる。
+  const seeds = [
+    "sai3a-002",
+    ...Array.from({ length: 8 }, (_, i) => `sai3a-test-default-${i}`),
+    "test15-bal-scan-181",
+    "test15-bal-scan-754",
+  ];
   let verifiedAtLeastOne = false;
   for (const seed of seeds) {
     const caseResult = runAutoplayCase({
@@ -188,7 +227,18 @@ test("buildAutoplayCaseLogs: paymentDefaultが発生した後の四半期でも�
       quarters: 8,
       companyIds: ["BAL"],
       candidate,
-      salesForceHeadcountOverride: 400,
+      // 【2026-08-09・Test16】600 → 2,000。
+      // domesticPurchaseCashAllocationRatio を 1.0 にして原料が回るようになり、
+      // 会社が生産・売上を確保できるため 600 では8四半期以内に paymentDefault へ
+      // 至らなくなった（default判定ロジックは一切変更していない。経営状態が
+      // 改善しただけである）。
+      //
+      // この資金圧迫レバーは営業人員の給与（SG&A）を膨らませるものであり、
+      // 調達側の資金配分比率とは独立している。したがって比率をどう変えても
+      // 圧迫の強さは変わらない＝比率非依存である。
+      // 実測: 2,000 で上記5seed全てが8四半期以内に paymentDefault へ至る
+      //      （600 では 0/5、2,000/5,000/12,000 では 5/5）。
+      salesForceHeadcountOverride: 2_000,
     });
     const log = buildAutoplayCaseLogs(caseResult);
     const defaultedTurn = log.quarterResults.find((r) => r.paymentDefault)?.turn;

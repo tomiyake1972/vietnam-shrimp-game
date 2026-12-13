@@ -35,6 +35,7 @@ import { PeriodV2, parsePeriod } from "../../core/period";
 import { HosoEqTons, Ratio, hosoEqTons, ratio, score0to100, unwrapUnit, usdPerHosoEqKg } from "../../core/units";
 import { COUNTRY_IDS, CountryId, DEMAND_MARKET_IDS, DemandMarketId, Product } from "../../market/types";
 import { CompanyId, ContractStatus, SalesContract } from "../../sales/types";
+import { SALES_MODEL_IDS } from "../../sales/salesModels";
 import { RawMaterialLot, RawMaterialLotStatus, RawMaterialSource } from "../../rawMaterials/types";
 import { FinishedGoodsLot, FinishedGoodsLotStatus, ProductionBatchRawMaterialConsumption } from "../../production/types";
 import {
@@ -69,7 +70,11 @@ import type { WorkforceState } from "../workforce";
 import type { SalesForceHiringState } from "../salesForceHiring";
 import type { ConsumerMarketCarryState, ConsumerMarketCarryStateTable } from "../../market/consumerInventory";
 import type { SalesBaseState } from "../salesBase";
+import type { CommercialHistoryState } from "../commercialHistoryState";
 import type { MarketEvolutionState, SupplyPressureDefinition } from "../marketEvolution";
+import type { PdMechanizationState } from "../pdMechanizationState";
+import type { FactoryLifecycleDecisionRecord, FactoryLifecycleStateTable } from "../../capex/factoryLifecycle";
+import type { ProductDevelopmentState } from "../productDevelopmentState";
 import {
   CompanyLabDraftEnvelope,
   CompanyLabPersistedCurrentState,
@@ -81,6 +86,7 @@ import {
   CURRENT_COMPANY_LAB_PERSISTED_STATE_VERSION,
 } from "./types";
 import { CompanyLabPersistedStateValidationError, UnsupportedCompanyLabPersistedStateVersionError } from "./errors";
+import { validatePersistedCrowdingDiagnostics } from "../../sales/persistedCrowdingDiagnostics";
 
 const EPSILON = 1e-6;
 
@@ -487,6 +493,11 @@ function validateCompanyFinanceState(raw: unknown, path: string): CompanyFinance
     otherLiabilities: requireNonNegativeUsdLike(obj.otherLiabilities, `${path}.otherLiabilities`) as CompanyFinanceState["otherLiabilities"],
     capitalStock: requireNonNegativeUsdLike(obj.capitalStock, `${path}.capitalStock`) as CompanyFinanceState["capitalStock"],
     retainedEarnings: requireUsdLike(obj.retainedEarnings, `${path}.retainedEarnings`) as CompanyFinanceState["retainedEarnings"],
+    // 【Phase DIV-1追加】既存保存データ（本フィールド導入前のRun）にはキーが存在しない。
+    // 欠落時は0（=まだ配当実績がないゲーム開始直後と同じ状態）として扱う（後方互換）。
+    distributableEarnings: (obj.distributableEarnings === undefined
+      ? 0
+      : requireUsdLike(obj.distributableEarnings, `${path}.distributableEarnings`)) as CompanyFinanceState["distributableEarnings"],
     finishedGoodsCostLedger: ledgerRaw.map((e, i) => validateLedgerEntry(e, `${path}.finishedGoodsCostLedger[${i}]`)),
   };
 }
@@ -590,8 +601,32 @@ function validateCapitalProject(raw: unknown, path: string): CapitalProject {
       ...(fc.readinessQuartersAfterCompletion !== undefined ? { readinessQuartersAfterCompletion: requireNonNegativeInteger(fc.readinessQuartersAfterCompletion, `${path}.futureCapacityEffect.readinessQuartersAfterCompletion`) } : {}),
     };
   }
+  // 【Test15追補・既知の欠落を修正】newFactoryConstruction案件のnewFactoryEffect
+  // （承認時スナップショット、Factory合成に必須）。これまでvalidateCapitalProjectで
+  // 一切検証・引き継ぎされておらず、保存・復元後にcompleted状態の新工場が
+  // Factory[]へ合成されなくなる欠落があったため、Task6でここに追加した。
+  let newFactoryEffect: CapitalProject["newFactoryEffect"];
+  if (obj.newFactoryEffect !== undefined) {
+    const nf = requireObject(obj.newFactoryEffect, `${path}.newFactoryEffect`);
+    const fc = requireObject(nf.fullCapacities, `${path}.newFactoryEffect.fullCapacities`);
+    const rampRaw = requireArray(nf.rampMultipliers, `${path}.newFactoryEffect.rampMultipliers`);
+    newFactoryEffect = {
+      fullCapacities: {
+        commonProcessing: requireFiniteNumber(fc.commonProcessing, `${path}.newFactoryEffect.fullCapacities.commonProcessing`),
+        hoso: requireFiniteNumber(fc.hoso, `${path}.newFactoryEffect.fullCapacities.hoso`),
+        pd: requireFiniteNumber(fc.pd, `${path}.newFactoryEffect.fullCapacities.pd`),
+        vap: requireFiniteNumber(fc.vap, `${path}.newFactoryEffect.fullCapacities.vap`),
+        freezingPackaging: requireFiniteNumber(fc.freezingPackaging, `${path}.newFactoryEffect.fullCapacities.freezingPackaging`),
+        coldStorage: requireFiniteNumber(fc.coldStorage, `${path}.newFactoryEffect.fullCapacities.coldStorage`),
+      },
+      rampMultipliers: rampRaw.map((r, i) => requireFiniteNumber(r, `${path}.newFactoryEffect.rampMultipliers[${i}]`)),
+    };
+  }
   const reasonsRaw = requireArray(obj.lastDiagnosticReasons, `${path}.lastDiagnosticReasons`);
   const lastDiagnosticReasons = reasonsRaw.map((r, i) => requireString(r, `${path}.lastDiagnosticReasons[${i}]`));
+  // 【Test15】PD省人化投資（pdMechanization）が対象とするFactoryId。他の案件種別
+  // では未使用のoptionalフィールド（capex/types.ts参照）。
+  const targetFactoryId = obj.targetFactoryId === undefined ? undefined : requireNonEmptyString(obj.targetFactoryId, `${path}.targetFactoryId`);
   return {
     projectId: requireNonEmptyString(obj.projectId, `${path}.projectId`),
     companyId: requireNonEmptyString(obj.companyId, `${path}.companyId`),
@@ -611,6 +646,8 @@ function validateCapitalProject(raw: unknown, path: string): CapitalProject {
     ...(capitalizedAmountUsd !== undefined ? { capitalizedAmountUsd } : {}),
     priority,
     ...(futureCapacityEffect !== undefined ? { futureCapacityEffect } : {}),
+    ...(newFactoryEffect !== undefined ? { newFactoryEffect } : {}),
+    ...(targetFactoryId !== undefined ? { targetFactoryId } : {}),
     lastDiagnosticReasons,
   };
 }
@@ -698,6 +735,15 @@ export function validateCompanyLabRuntimeSnapshot(raw: unknown, path: string): C
   // 【営業人員の追加採用・forward-port・schemaVersion 5】キー欠落（v1〜v4の
   // 既存データ）は空（{ companies: [] }）として復元する。
   const salesForceHiringState = validateSalesForceHiringState(obj.salesForceHiringState, `${path}.salesForceHiringState`);
+  // 【Test15・schemaVersion 7】optionalなFactory単位PD稼働率・会社単位VAP商品開発
+  // スコア。キー欠落（v1〜v6の既存データ）はundefined（未設定＝既定初期値扱い）
+  // として復元する。
+  const factoryLifecycleState = validateFactoryLifecycleState(obj.factoryLifecycleState, `${path}.factoryLifecycleState`);
+  const pdMechanizationState = validatePdMechanizationState(obj.pdMechanizationState, `${path}.pdMechanizationState`);
+  const productDevelopmentState = validateProductDevelopmentState(obj.productDevelopmentState, `${path}.productDevelopmentState`);
+  // 【Phase 6C】optionalな商業実績履歴（提出→成約の転換率観測用）。
+  // キー欠落（それ以前の既存データ）はundefined（履歴なし＝学習しない）として復元する。
+  const commercialHistoryState = validateCommercialHistoryState(obj.commercialHistoryState, `${path}.commercialHistoryState`);
   const isComplete = requireBoolean(obj.isComplete, `${path}.isComplete`);
 
   return {
@@ -716,7 +762,51 @@ export function validateCompanyLabRuntimeSnapshot(raw: unknown, path: string): C
     ...(salesBaseState ? { salesBaseState } : {}),
     ...(marketEvolutionState ? { marketEvolutionState } : {}),
     salesForceHiringState,
+    ...(factoryLifecycleState ? { factoryLifecycleState } : {}),
+    ...(pdMechanizationState ? { pdMechanizationState } : {}),
+    ...(productDevelopmentState ? { productDevelopmentState } : {}),
+    ...(commercialHistoryState ? { commercialHistoryState } : {}),
     isComplete,
+  };
+}
+
+/**
+ * 【Phase 6C】商業実績履歴（自社が過去に提出した販売計画）の検証。
+ * キー欠落・nullはundefined（履歴なし）を返す（salesBaseStateと同じ後方互換方式であり、
+ * マイグレーション処理は不要）。
+ */
+function validateCommercialHistoryState(raw: unknown, path: string): CommercialHistoryState | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  const obj = requireObject(raw, path);
+  const companiesRaw = requireArray(obj.companies, `${path}.companies`);
+  return {
+    companies: companiesRaw.map((c, i) => {
+      const companyPath = `${path}.companies[${i}]`;
+      const companyObj = requireObject(c, companyPath);
+      const submissionsRaw = requireArray(companyObj.submissions, `${companyPath}.submissions`);
+      return {
+        companyId: requireNonEmptyString(companyObj.companyId, `${companyPath}.companyId`),
+        submissions: submissionsRaw.map((r, j) => {
+          const recordPath = `${companyPath}.submissions[${j}]`;
+          const recordObj = requireObject(r, recordPath);
+          const cellsRaw = requireArray(recordObj.submittedByMarketProduct, `${recordPath}.submittedByMarketProduct`);
+          return {
+            turn: requireFiniteNumber(recordObj.turn, `${recordPath}.turn`),
+            period: requirePeriod(recordObj.period, `${recordPath}.period`),
+            submittedTotalTons: requireFiniteNumber(recordObj.submittedTotalTons, `${recordPath}.submittedTotalTons`),
+            submittedByMarketProduct: cellsRaw.map((cell, k) => {
+              const cellPath = `${recordPath}.submittedByMarketProduct[${k}]`;
+              const cellObj = requireObject(cell, cellPath);
+              return {
+                market: requireEnum(cellObj.market, DEMAND_MARKET_IDS, `${cellPath}.market`),
+                product: requireEnum(cellObj.product, PRODUCTS_FOR_SALES_BASE, `${cellPath}.product`),
+                tons: requireFiniteNumber(cellObj.tons, `${cellPath}.tons`),
+              };
+            }),
+          };
+        }),
+      };
+    }),
   };
 }
 
@@ -883,6 +973,85 @@ function validateMarketEvolutionState(raw: unknown, path: string): MarketEvoluti
   };
 }
 
+/**
+ * 【Test15・schemaVersion 5】Factory単位PD稼働率状態の検証。キー欠落（v1〜v4の
+ * 既存データ）・nullはundefined（未設定＝initialPdUtilizationRatio(0.0)扱い）を
+ * 返す。存在する場合はエントリごとにfactoryId・companyId・稼働率（[0,1]の
+ * 有限数）を検証する。
+ */
+/**
+ * 【ENG-FAC-1・schemaVersion 8】Factory lifecycle決定ログの検証。キー欠落
+ * （v1〜v7の既存データ）・nullはundefined（＝全工場OPERATING）を返す。
+ *
+ * 決定type・decidedPeriodは厳密に検証する（未知の値を黙って通すと、
+ * resolveFactoryLifecycleStateAtが不正なstateを導出しうるため）。
+ * 数値フィールドを持たないため、NaN/undefinedがエンジンへ流入する経路は無い。
+ */
+function validateFactoryLifecycleState(raw: unknown, path: string): FactoryLifecycleStateTable | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  const obj = requireObject(raw, path);
+  const companiesRaw = requireArray(obj.companies, `${path}.companies`);
+  const companies = companiesRaw.map((c, i) => {
+    const companyPath = `${path}.companies[${i}]`;
+    const companyObj = requireObject(c, companyPath);
+    const decisionsRaw = requireArray(companyObj.decisions, `${companyPath}.decisions`);
+    const decisions = decisionsRaw.map((d, j) => {
+      const decisionPath = `${companyPath}.decisions[${j}]`;
+      const decisionObj = requireObject(d, decisionPath);
+      const type = requireNonEmptyString(decisionObj.type, `${decisionPath}.type`);
+      if (type !== "MOTHBALL_FACTORY" && type !== "REACTIVATE_FACTORY" && type !== "SELL_FACTORY") {
+        fail(`${decisionPath}.type`, "MOTHBALL_FACTORY / REACTIVATE_FACTORY / SELL_FACTORY のいずれかである必要があります");
+      }
+      return {
+        factoryId: requireNonEmptyString(decisionObj.factoryId, `${decisionPath}.factoryId`),
+        type: type as FactoryLifecycleDecisionRecord["type"],
+        decidedPeriod: requirePeriod(decisionObj.decidedPeriod, `${decisionPath}.decidedPeriod`),
+      };
+    });
+    return { companyId: requireNonEmptyString(companyObj.companyId, `${companyPath}.companyId`), decisions };
+  });
+  return { companies };
+}
+
+function validatePdMechanizationState(raw: unknown, path: string): PdMechanizationState | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  const obj = requireObject(raw, path);
+  const entriesRaw = requireArray(obj.entries, `${path}.entries`);
+  const entries = entriesRaw.map((e, i) => {
+    const entryPath = `${path}.entries[${i}]`;
+    const entryObj = requireObject(e, entryPath);
+    const previousQuarterPdUtilization = requireFiniteNumber(entryObj.previousQuarterPdUtilization, `${entryPath}.previousQuarterPdUtilization`);
+    if (previousQuarterPdUtilization < -EPSILON || previousQuarterPdUtilization > 1 + EPSILON) {
+      fail(`${entryPath}.previousQuarterPdUtilization`, "[0,1]の範囲である必要があります");
+    }
+    return {
+      factoryId: requireNonEmptyString(entryObj.factoryId, `${entryPath}.factoryId`),
+      companyId: requireNonEmptyString(entryObj.companyId, `${entryPath}.companyId`),
+      previousQuarterPdUtilization,
+    };
+  });
+  return { entries };
+}
+
+/**
+ * 【Test15・schemaVersion 5】会社単位VAP商品開発スコア状態の検証。キー欠落
+ * （v1〜v4の既存データ）・nullはundefined（未設定＝中立値50扱い）を返す。
+ */
+function validateProductDevelopmentState(raw: unknown, path: string): ProductDevelopmentState | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  const obj = requireObject(raw, path);
+  const entriesRaw = requireArray(obj.entries, `${path}.entries`);
+  const entries = entriesRaw.map((e, i) => {
+    const entryPath = `${path}.entries[${i}]`;
+    const entryObj = requireObject(e, entryPath);
+    return {
+      companyId: requireNonEmptyString(entryObj.companyId, `${entryPath}.companyId`),
+      score: wrapUnitConstructor(score0to100, entryObj.score, `${entryPath}.score`),
+    };
+  });
+  return { entries };
+}
+
 // ---------------------------------------------------------------------
 // 8. CompanyFixture・CompanyLabConfig（軽量検証。静的フィクスチャデータ）
 // ---------------------------------------------------------------------
@@ -953,6 +1122,34 @@ function validateSai5FeatureFlags(raw: unknown, path: string): Sai5FeatureFlags 
 function validateCompanyLabConfig(raw: unknown, path: string): CompanyLabConfig {
   const obj = requireObject(raw, path);
   const sai5 = validateSai5FeatureFlags(obj.sai5, `${path}.sai5`);
+  /**
+   * 【Phase SAI-5B】standardAiProfileMode（会社別ManagementProfile/
+   * CompanyOrientationProfileを適用するか）の復元。上のsai5と全く同じ理由で、
+   * ここに書かないと保存→読み込みで黙って落ちる（Lab作成時にONを書き込んでも
+   * Redisから読み直した瞬間にOFFへ戻り、AI4社が会社差ゼロで動いてしまう）。
+   *
+   * 未指定（SAI-5B以前に保存されたLab）はundefinedのまま返し、従来どおり
+   * OFF相当の挙動になる（後方互換。マイグレーションは不要）。
+   */
+  const standardAiProfileMode =
+    obj.standardAiProfileMode === undefined || obj.standardAiProfileMode === null
+      ? undefined
+      : requireEnum(obj.standardAiProfileMode, ["OFF", "ON"] as const, `${path}.standardAiProfileMode`);
+  /**
+   * 【ENG-SALES-MODEL-PERSIST-2】販売モデルの versioned ID。
+   *
+   * sai5・standardAiProfileMode と全く同じ後方互換方針:
+   *   キー欠落（本機能以前に保存された全データ）は undefined を返し、従来どおり
+   *   sai5 由来の legacy variant 解決になる（＝既存 saved run の挙動は不変。
+   *   マイグレーションは不要で、schemaVersion も上げていない）。
+   * 一方、**値が入っているのに registry に無い ID は decode 失敗**にする
+   * （requireEnum。未知 ID を黙って legacy へ落とすと、tiered で保存したはずの Lab が
+   *   静かに別モデルで走ってしまうため）。
+   */
+  const salesModelId =
+    obj.salesModelId === undefined || obj.salesModelId === null
+      ? undefined
+      : requireEnum(obj.salesModelId, SALES_MODEL_IDS, `${path}.salesModelId`);
   return {
     scenarioId: requireNonEmptyString(obj.scenarioId, `${path}.scenarioId`),
     mode: requireEnum(obj.mode, SCENARIO_MODES, `${path}.mode`),
@@ -963,6 +1160,8 @@ function validateCompanyLabConfig(raw: unknown, path: string): CompanyLabConfig 
       return n;
     })(),
     ...(sai5 === undefined ? {} : { sai5 }),
+    ...(standardAiProfileMode === undefined ? {} : { standardAiProfileMode }),
+    ...(salesModelId === undefined ? {} : { salesModelId }),
   };
 }
 
@@ -1024,7 +1223,23 @@ function validateCompanyQuarterRecord(raw: unknown, path: string): CompanyQuarte
       fail(path, `CompanyQuarterRecordに必須フィールド "${key}" が存在しません`);
     }
   }
-  return { ...obj, turn, period } as unknown as CompanyQuarterRecord;
+  /**
+   * 【ENG-CROWDING-MARKDOWN-3 / v9】市場集中による価格下落の診断。
+   * v8 以前のデータにはキー自体が存在しないため、undefined はそのまま undefined
+   * （＝Crowding 無しのターン）として扱い、例外にしない。
+   * 値がある場合だけ形を検証する（NaN / Infinity / 未知バージョンを通さない）。
+   */
+  const crowdingDiagnostics = validatePersistedCrowdingDiagnostics(
+    obj.crowdingDiagnostics,
+    fail,
+    `${path}.crowdingDiagnostics`
+  );
+  return {
+    ...obj,
+    turn,
+    period,
+    ...(crowdingDiagnostics === undefined ? {} : { crowdingDiagnostics }),
+  } as unknown as CompanyQuarterRecord;
 }
 
 // ---------------------------------------------------------------------

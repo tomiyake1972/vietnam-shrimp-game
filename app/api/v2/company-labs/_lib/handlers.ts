@@ -30,6 +30,7 @@ import { generateUniqueLabId } from "./labIdGenerator";
 import { buildApiDecisionsProvider } from "./decisionsProvider";
 import { toDraftSummaryDto, toHistoryEntrySummaryDto, toLabStateDto, toLabSummaryDto } from "./responseDto";
 import { DEFAULT_PROCESSING_LOCK_TTL_MS } from "../../../../lib/v2/companyLab/application/companyLabQuarterFlowService";
+import { DEFAULT_RUNTIME_STANDARD_AI_PROFILE_MODE } from "../../../../lib/v2/companyLab/standardAi/orientationProfile";
 
 export type ApiResult = ApiErrorResponse | { readonly status: number; readonly body: unknown };
 
@@ -44,7 +45,7 @@ function badRequest(message: string): ApiResult {
 export async function handleCreateLab(deps: CompanyLabApiDependencies, rawBody: unknown, now: string): Promise<ApiResult> {
   const bodyResult = validateCreateLabRequestBody(rawBody);
   if (!bodyResult.ok) return badRequest(bodyResult.message);
-  const { scenarioId, mode, seed, turns, playerCompanyId } = bodyResult.value;
+  const { scenarioId, mode, seed, turns, playerCompanyId, salesModelId } = bodyResult.value;
 
   let labId: string;
   if (bodyResult.value.labId !== undefined) {
@@ -60,7 +61,25 @@ export async function handleCreateLab(deps: CompanyLabApiDependencies, rawBody: 
   try {
     // 【Phase 8C-3B】playerCompanyIdはvalidation.tsで既知の5社IDであることを検証済み。
     // Application Service層（createLab）がさらにfixturesとの整合性を防御的に確認する。
-    const result = await deps.service.createLab({ labId, config: { scenarioId, mode, seed, turns }, playerCompanyId, now });
+    // 【Phase SAI-5B】新規Labの既定は DEFAULT_RUNTIME_STANDARD_AI_PROFILE_MODE（="ON"）。
+    // 会社別ManagementProfile/CompanyOrientationProfileを実ゲームのCompany Labでも
+    // 有効にするため、作成時にconfigへ明示的に書き込む（保存済みLabは書き換えない＝
+    // 既存Labの挙動は変わらない）。Standard AIへ実際に渡す経路は decisionsProvider.ts。
+    const result = await deps.service.createLab({
+      labId,
+      // 【ENG-SALES-MODEL-PERSIST-2】salesModelId は validation.ts で allowlist 済み。
+      // 未指定ならキー自体を付けない（既存 Lab と同一形状＝従来挙動）。
+      config: {
+        scenarioId,
+        mode,
+        seed,
+        turns,
+        standardAiProfileMode: DEFAULT_RUNTIME_STANDARD_AI_PROFILE_MODE,
+        ...(salesModelId === undefined ? {} : { salesModelId }),
+      },
+      playerCompanyId,
+      now,
+    });
     return { status: 201, body: { lab: toLabSummaryDto(result.stored) } };
   } catch (e) {
     return mapDomainErrorToHttp(e);

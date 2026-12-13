@@ -273,6 +273,16 @@ export interface CompanyFinanceState {
   readonly capitalStock: Usd;
   /** 利益剰余金（負数を許容する。毎四半期、当期純利益でロールフォワードする）。 */
   readonly retainedEarnings: Usd;
+  /**
+   * 【Phase DIV-1追加・実装指示§5・§6】ゲーム開始後に生み出した分配可能利益
+   * （game-start distributable base = 0からシードし、以後は毎四半期当期純利益で
+   * retainedEarningsと同じ式でロールフォワードし、配当実行時にのみ減額する）。
+   * retainedEarningsとは異なり、game-start時点の初期利益剰余金（会社ごとの
+   * 残差値）を一切含まない。配当可能額(maxDividend)の算定にはこちらのみを使い、
+   * retainedEarnings全額を配当可能とはしない（実装指示§6）。負数を許容しない
+   * （配当はこの値とcashの小さい方を上限に制限されるため、通常負にはならない）。
+   */
+  readonly distributableEarnings: Usd;
   /** 完成品原価台帳（在庫評価の会社別レジャー）。 */
   readonly finishedGoodsCostLedger: readonly FinishedGoodsCostLedgerEntry[];
 }
@@ -324,6 +334,17 @@ export interface CostOfSalesBreakdown {
    * 同時に現金支出へ反映する（capex未指定時は常に0。実装指示§5）。
    */
   readonly capexMaintenanceCost: Usd;
+  /**
+   * 【ENG-FAC-1】Factory lifecycleにともなう工場維持費。内訳は
+   *   - MOTHBALLED工場のcarrying cost（通常cash固定費×25%）
+   *   - SALE_PENDING工場のholding cost（同×10%）
+   *   - 当四半期に再稼働を決定した工場のreactivation cost
+   * の合計。capexMaintenanceCost・idleLaborCostと同様に、完成品原価・単位原価台帳・
+   * 完成品在庫へは一切吸収せず、発生した四半期に全額を売上原価区分の独立項目として
+   * 費用化し、同時に現金支出へ反映する（休止中の工場の維持費が在庫原価へ紛れ込む
+   * ことを構造的に防ぐ）。lifecycle未使用時は常に0。
+   */
+  readonly factoryLifecycleCarryingCost: Usd;
 }
 
 /** 財務会計PL（全部原価計算）。 */
@@ -345,6 +366,13 @@ export interface ProfitAndLossStatement {
   readonly sellingGeneralAdmin: Usd;
   /** 営業利益。 */
   readonly operatingProfit: Usd;
+  /**
+   * 【ENG-FAC-1】固定資産売却損益（営業外損益）。工場売却完了四半期(T+2)に
+   *   Sale Proceeds − Net Book Value
+   * を認識する。回収率70%が既定のため通常は負値（売却損）になる。
+   * 売却が無い四半期・この機能を使わない場合は常に0。
+   */
+  readonly assetDisposalGainLoss: Usd;
   /** 支払利息（既存借入に対する簡易利息）。 */
   readonly interestExpense: Usd;
   /** 税引前利益。 */
@@ -446,6 +474,16 @@ export interface CashFlowStatement {
   readonly investingCashFlow: Usd;
   /** 財務活動によるCF（Phase 8Aでは新規借入・返済なしのため0）。 */
   readonly financingCashFlow: Usd;
+  /**
+   * 【年間純利益ベース配当】当四半期に実際に支払った配当（正の額）。
+   * financingCashFlow にはこの額が**マイナスとして既に含まれている**ため、
+   * 二重に差し引かないこと（内訳の明示用フィールド）。
+   *
+   * 配当が無い四半期・この機能より前に確定した既存の決算結果には存在しない
+   * （optional）。未定義は「配当0」ではなく「この機能が無かった頃の記録」であり、
+   * 表示側は推測で0を埋めず区別できるようにする。
+   */
+  readonly dividendsPaid?: Usd;
   /** 現金増減（= CFO + CFI + CFF）。 */
   readonly netCashChange: Usd;
   readonly openingCash: Usd;
@@ -562,23 +600,54 @@ export interface ContributionMarginReport {
   readonly netRevenue: Usd;
   /** 変動原料費（販売分に含まれる原料費）。 */
   readonly variableRawMaterialCost: Usd;
-  /** 変動加工費（販売分の基準・追加加工費＋変動ユーティリティ）。 */
+  /**
+   * 変動加工費。次の合計（quarterClose.ts参照）。
+   * (a) 売上対応加工費（販売分の基準・追加加工費）
+   * (b) 売上対応変動用役費（販売分の変動ユーティリティ）
+   * (c) 未吸収変動用役費（unabsorbedVariableUtilityPortion。ゼロ生産四半期に
+   *     発生した変動ユーティリティのうち、在庫へ吸収されず当期費用となる分）
+   */
   readonly variableProcessingCost: Usd;
-  /** 変動労務費（販売分の臨時ワーカー費・残業費配賦）。 */
+  /**
+   * 変動労務費。次の合計（quarterClose.ts参照）。
+   * (a) 売上対応変動労務費（販売分の臨時ワーカー費・残業費配賦）
+   * (b) 未吸収変動労務費（unabsorbedVariableLaborPortion。ゼロ生産四半期・
+   *     ゼロ投入バッチで発生し、在庫へ吸収されず当期費用となる変動労務費）
+   */
   readonly variableLaborCost: Usd;
   /** 変動品質費（当期の再加工費＋廃棄損の変動費相当）。 */
   readonly variableQualityCost: Usd;
-  /** 変動販売費（販売物流費）。 */
+  /**
+   * 変動販売費。sellingLogisticsCost（販売物流費）と
+   * salesForceSeveranceCost（営業人員退職金）の合計。
+   * 退職金は既存 costRecords の意味（behavior="variable" /
+   * shortTermReducibility="reducible"）を優先して変動販売費に含めており、
+   * fixedPersonnelCost へは入れない。
+   */
   readonly variableSellingCost: Usd;
   readonly totalVariableCost: Usd;
   readonly contributionMargin: Usd;
   /** 純売上高0の場合はundefined。 */
   readonly contributionMarginRatio?: number;
-  /** 固定製造費（当期発生額: 正社員労務費＋工場固定費＋固定ユーティリティ＋減価償却）。 */
+  /**
+   * 固定製造費（当期発生額）。次の合計（quarterClose.ts参照）。
+   * regularLaborCost（常用労務費。productive分とidleLaborCostの合計であり、
+   * idleLaborCostをここへ別途加算すると二重計上になるため加算しない）
+   * ＋ factoryFixedCost ＋ utilityFixedCost ＋ depreciation
+   * ＋ capexMaintenanceCost（設備維持費）
+   * ＋ factoryLifecycleCarryingCost（工場ライフサイクル保有費）
+   */
   readonly fixedManufacturingCost: Usd;
-  /** 固定人件費（営業・調達人件費）。 */
+  /**
+   * 固定人件費（営業人件費＋調達人件費）。
+   * salesForceSeveranceCost は変動販売費側に含めるため、ここには含めない。
+   */
   readonly fixedPersonnelCost: Usd;
-  /** 固定販管費（一般管理固定費）。 */
+  /**
+   * 固定販管費。adminFixed（一般管理固定費）と
+   * vapProductDevelopmentSpendUsd（VAP商品開発費。数量にも売上にも比例せず
+   * 在庫へも吸収されない期間固定費）の合計。
+   */
   readonly fixedSellingAdminCost: Usd;
   readonly totalFixedCost: Usd;
   /** 管理会計上の営業利益（= contributionMargin - totalFixedCost）。 */
@@ -595,7 +664,16 @@ export interface ContributionMarginReport {
   readonly assumedProductMix: readonly { readonly product: Product; readonly netRevenueShare: number }[];
   readonly byProduct: readonly ContributionMarginByDimension[];
   readonly byMarket: readonly ContributionMarginByDimension[];
-  /** 商品・市場へ配賦していない共通固定費（= totalFixedCost - 各直接固定費の合計）。 */
+  /**
+   * 商品・市場へ配賦していない共通固定費（= totalFixedCost - 各直接固定費の合計）。
+   * 商品別へ直接配賦されるのは productiveRegularLaborCost ＋ factoryFixedCost
+   * ＋ utilityFixedCost ＋ depreciation のみであるため、当期に配賦が成立する
+   * 四半期では恒等的に次と一致する。
+   *   idleLaborCost（遊休労務費。常にどの商品にも配賦しない）
+   *   ＋ capexMaintenanceCost ＋ factoryLifecycleCarryingCost
+   *   ＋ fixedPersonnelCost ＋ fixedSellingAdminCost
+   * ゼロ生産四半期は配賦自体が成立しないため commonFixedCost = totalFixedCost。
+   */
   readonly commonFixedCost: Usd;
   /**
    * 商品別へ直接帰属できない共通変動費（原料の期限切れ廃棄損等）。

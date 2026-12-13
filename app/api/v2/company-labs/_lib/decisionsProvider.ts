@@ -34,7 +34,10 @@
 import { CompanyDecisionInput, CompanyFixture, CompanyLabState } from "../../../../lib/v2/companyLab/types";
 import { CompanyId } from "../../../../lib/v2/sales/types";
 import { buildCompanyOwnState } from "../../../../lib/v2/companyLab/runner";
-import { generateStandardAiDecision } from "../../../../lib/v2/companyLab/standardAi/policy";
+import { generateStandardAiDecisionWithDiagnostics } from "../../../../lib/v2/companyLab/standardAi/policy";
+import { toStandardAiCostProjection } from "../../../../lib/v2/companyLab/standardAi/costProjection";
+import { buildTurnEconomicsProjection } from "../../../../lib/v2/companyLab/turnEconomicsProjection";
+import { resolveStandardAiProfileForMode } from "../../../../lib/v2/companyLab/standardAi/orientationProfile";
 import { CompanyLabDecisionContext, CompanyLabDecisionsProvider } from "../../../../lib/v2/companyLab/application/companyLabQuarterFlowService";
 import { CompanyLabQuarterProcessingError } from "../../../../lib/v2/companyLab/persistence/errors";
 import { CompanyDecisionDraft, buildDecisionInputFromDraft } from "../../../../v2/company-lab/decisionDraft";
@@ -87,12 +90,38 @@ export function buildApiDecisionsProvider(labId: string): CompanyLabDecisionsPro
   return (context: CompanyLabDecisionContext): Readonly<Record<CompanyId, CompanyDecisionInput>> => {
     const { restoredState, fixtures, publicInfo, period, turn, playerCompanyId, submittedDraftBody } = context;
     const decisions: Record<CompanyId, CompanyDecisionInput> = {};
+    /**
+     * 【#05 費用Projection接続】保存済みRunのScenario snapshot（restoredState）を正本に、
+     * そのTurnの費用前提を **Turnにつき1回だけ** 構築して全社へ同じ参照を配る。
+     */
+    const costProjection = toStandardAiCostProjection(
+      buildTurnEconomicsProjection({ definition: restoredState.scenarioState.definition, turn })
+    );
     for (const fixture of fixtures) {
       if (fixture.companyId === playerCompanyId) {
         decisions[fixture.companyId] = buildPlayerDecision(labId, fixture, restoredState, submittedDraftBody);
       } else {
         const ownState = buildCompanyOwnState(restoredState, fixture);
-        decisions[fixture.companyId] = generateStandardAiDecision(fixture, ownState, publicInfo, period, turn);
+        /**
+         * 【Phase SAI-5B】simulation/engine.ts と同じ唯一のSSoT
+         * （resolveStandardAiProfileForMode）で会社別paramsを解決してから渡す。
+         * 以前はparamsを渡していなかったため、Company LabのAI4社は
+         * STANDARD_AI_PARAMETERS_V1（会社差ゼロ）で動いていた。
+         * modeはLab作成時にconfigへ書き込まれた値をそのまま使う（既存Labは
+         * mode未記録＝OFFのままで、過去のLabの挙動は変わらない）。
+         */
+        const params = resolveStandardAiProfileForMode(fixture.companyId, restoredState.config.standardAiProfileMode).params;
+        decisions[fixture.companyId] = generateStandardAiDecisionWithDiagnostics(
+          fixture,
+          ownState,
+          publicInfo,
+          period,
+          turn,
+          params,
+          undefined,
+          undefined,
+          costProjection
+        ).decision;
       }
     }
     return decisions;

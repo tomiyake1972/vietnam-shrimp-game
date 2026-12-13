@@ -15,6 +15,7 @@ import { CompanyFixture } from "../types";
 import { unwrapUnit } from "../../core/units";
 import { computeQuarterlyLaborCost } from "../workforce";
 import { DemandMarketId, Product } from "../../market/types";
+import type { GrowthPressureParameters } from "./growth/growthPressure";
 
 export interface StandardAiParameters {
   // --- 在庫目標（生産・調達共通） ---
@@ -137,8 +138,108 @@ export interface StandardAiParameters {
   readonly capexCurrentShortfallRatioThreshold: number;
   /** 設備投資後も安全に維持できる現金の、最低バッファに対する倍率（これ未満なら見送り）。 */
   readonly capexCashSafetyMultiple: number;
+  /**
+   * 【Test16】設備投資の現金ゲートの方式。
+   *   "costBased"      … 最低現金バッファ ＋ 投資額 ＋ 投資額×capexCostSafetyRatio
+   *   "legacyMultiple" … 最低現金バッファ × capexCashSafetyMultiple（旧方式）
+   * 旧方式は投資額と無関係に会社規模だけで必要現金を決めるため、
+   * 8M USDの投資に45〜60M USDの現金保有を要求していた。
+   */
+  readonly capexCashGateMode: "costBased" | "legacyMultiple";
+  /**
+   * 【Test16】投資額に対する追加安全余裕の比率（costBasedのときのみ使用）。
+   * 「投資後に最低現金バッファを割らない」ぶん（投資額そのもの）は
+   * この比率とは別に必ず確保するため、必要現金は
+   *   targetMinimumCash + cost × (1 + capexCostSafetyRatio)
+   * となる。
+   */
+  readonly capexCostSafetyRatio: number;
   /** 借入残高が会社規模推定に対してこの比率を超えたら、財務健全性を理由にcapexを見送る。 */
   readonly capexMaxLoanToSizeRatio: number;
+  /**
+   * 【CE-1新設】PD機械化（pdMechanization）案件の投資判断に使う、許容回収期間（四半期）。
+   * 「投資額 ÷ 想定四半期人件費削減額」がこの期間以内であれば経済性ありと判定する
+   * 基準しきい値。既存のcapexCurrentShortfallRatioThreshold等とは独立した、
+   * 労務生産性投資（機械化）専用の1つのしきい値。productOrientationMultipliers.pd
+   * とcapexCurrentShortfallRatioThresholdの比率（既存のFinancial Conservatism
+   * 由来）で会社ごとに実効的に加減されるため、この値自体は全社一律の基準値
+   * （初期値は校正前の暫定値、CE-1ベンチマーク実施前は変更しない）。
+   */
+  readonly pdMechanizationMaxPaybackQuarters: number;
+  /**
+   * 【CE-2新設】VAP商品開発費（vapProductDevelopmentSpendUsd）の投資判断に使う、
+   * 許容「affordability」期間（四半期）。VAP商品開発の効果は
+   * companyLab/productDevelopmentState.tsのスコア（→sales/allocation.tsの
+   * 非価格競争力ウェイトへの間接効果）であり、CAPEXのような直接的な$回収額の
+   * 式が既存コードに存在しない（想像で新しい弾力性係数を作らない・指示§2/§39）。
+   * そのため「投資額 ÷ 直近四半期の実際のVAP貢献利益（既存のtargetMarginUsdPerHosoEqKg
+   * ×実績VAP生産量から算出、新しい効果値ではない）」を、投資額が現在のVAP事業
+   * 規模に対して"身の丈に合っているか"を測るaffordability指標として使う
+   * （文字通りのROI paybackではないことを明示するため、コード内コメントでは
+   * 一貫して"affordability"と呼ぶ）。この値以下のtierだけを経済的に妥当とみなす。
+   */
+  readonly vapProductDevelopmentMaxAffordabilityQuarters: number;
+  /**
+   * 【CE-2新設】VAP商品開発スコア（0〜100、companyLab/productDevelopmentState.ts）の
+   * ヘッドルーム（= 1 − score/100、既存の飽和型スコア更新式にそのまま存在する量）が
+   * この比率を下回ったら「これ以上投資しても得られる伸びがほぼ無い」とみなし、
+   * 新規支出を見送る（指示§18 saturation guard）。新しい効果値ではなく、既存の
+   * ヘッドルーム式へ判断しきい値を1つ足すだけ。
+   */
+  readonly vapProductDevelopmentMinHeadroomRatio: number;
+  /**
+   * 【Standard AI Investment Portfolio Calibration・Phase PC-2A新設】VAP商品開発の
+   * Investment Intensity（0〜1、headroom・VAP事業規模・affordabilityの単純平均。
+   * decision/vapProductDevelopment.ts参照）がこの値以上ならHIGH intensity（$500k候補）、
+   * 下回ればMEDIUM/LOW判定へ進む。PC-1.5監査で判明した「affordabilityが通れば必ず
+   * 最大tierになる」bang-bang挙動（指示§2-3）を解消するため、tier選定を
+   * affordability単独ではなくIntensity（3要素の合成）で決めるように変更した
+   * （指示§9「最大tierがaffordableなら必ず最大tierにはしない」）。
+   */
+  readonly vapProductDevelopmentIntensityHighThreshold: number;
+  /**
+   * 【Phase PC-2A新設】同上のIntensityがこの値以上ならMEDIUM intensity（$250k候補）、
+   * 下回ればLOW intensity（$100k候補）。
+   */
+  readonly vapProductDevelopmentIntensityMediumThreshold: number;
+  /**
+   * 【Phase PC-2A新設・BEFORE/AFTER比較用ablationスイッチ】省略時（=undefined）は
+   * 新方式（Investment Intensity）。falseのときだけPC-2A以前の挙動（常に最高tierから
+   * affordability・財務ゲートを満たす最初のtierを選ぶ）を再現する。
+   */
+  readonly vapDevelopmentTierIntensityEnabled?: boolean;
+  /**
+   * 【Standard AI Capability Expansion・Phase CE-3新設】品質管理設備
+   * （qualityControlEquipment）投資の合成Quality Needスコア（0〜1程度、
+   * decision/capex.tsのcomputeQualityNeedScore参照）に対するしきい値。
+   * このスコアがしきい値を超えたFactoryだけが候補になる。PD機械化の
+   * pdMechanizationMaxPaybackQuarters・VAP開発のvapProductDevelopment
+   * MaxAffordabilityQuartersと同じく、productOrientationMultipliers（既存の
+   * 商品志向、PD/VAP対HOSOの比）とcapexCurrentShortfallRatioThreshold由来の
+   * financialConservatismRatioで会社ごとに実効的に加減される（新しいStrategy
+   * Profile型は作らない・指示§13）。この値自体は全社一律の基準値（初期値は
+   * 校正前の暫定値、CE-3ベンチマーク実施前は変更しない）。
+   */
+  readonly qualityEquipmentNeedThreshold: number;
+  /**
+   * 【Standard AI CE-3A新設・監査専用】品質管理設備の候補生成そのものを無効化する
+   * ためのablation switch。省略時（undefined）は有効（＝CE-3までの挙動と完全に
+   * 同一）。falseを明示的に渡した場合のみ、decision/capex.tsのQuality Equipment
+   * 候補ブロックを丸ごとスキップする（PD Mechanization・VAP Product Development・
+   * Line CAPEX・New Factory等、他の判断ロジックは一切変更しない）。
+   * Customer Trust Attribution監査（CE-3A）のcontrolled ablation benchmark
+   * （品質管理設備ONとの比較用）だけに使う注入口であり、既定挙動・既存の
+   * 全呼び出し元・全既存テストには一切影響しない。
+   */
+  readonly qualityEquipmentCapabilityEnabled?: boolean;
+  /**
+   * 【Standard AI Factory Activation・Phase FA-1新設・監査専用ablation】
+   * falseを明示的に渡した場合だけ、decision/labor.tsの新設Factoryぶん労働
+   * baseline合成（FA-1で修正した既存バグの修正部分）を無効化し、修正前の
+   * 挙動（新設Factoryへ一切WorkerAssignmentが生成されない）を再現する。
+   * 省略時（undefined）は必ず有効＝FA-1後の正しい挙動。
+   */
+  readonly factoryActivationLaborFixEnabled?: boolean;
 
   // --- 養殖 ---
   /** 養殖の期待収穫比率（池入れ量→収穫量の目安）。 */
@@ -171,6 +272,90 @@ export interface StandardAiParameters {
    *  が「PD・VAP能力不足が継続した場合の設備投資判断を少し早める」を、HOSOには
    *  影響させずPD/VAPだけに適用するための差し込み口。 */
   readonly capexShortfallThresholdBiasByProduct: Readonly<Partial<Record<Product, number>>>;
+
+  // --- 【2026-08-05新設】Strategic Intent / Target Scale Band ---
+  /**
+   * 成長姿勢（strategicIntent.tsのStrategicGrowthPosture）ごとの、Target Scale Bandの
+   * 算定倍率。基準（currentSustainableScaleTons、targetScale.ts参照）に対する
+   * min/preferred/maxの倍率。8期先市場を精密予測しての決定ではなく、「経営感覚」
+   * としての幅を表す（三宅さんご指示§4「だいたい16,000〜20,000t程度」のイメージ）。
+   * 明示パラメータ化・文書化（STANDARD_AI_STRATEGIC_INTENT_AND_TARGET_SCALE.md）・
+   * テスト（targetScale.test.ts）を必須とする（新しい恣意的なmagic numberの
+   * 多用を避けるため、この1箇所に集約する）。
+   */
+  readonly targetScaleGrowthBandMultiplierByPosture: Readonly<
+    Record<"DEFENSIVE" | "BALANCED_GROWTH" | "AGGRESSIVE_GROWTH", { readonly min: number; readonly preferred: number; readonly max: number }>
+  >;
+  /**
+   * Target Scale算定時、当期実現売上（lastQuarterActualProductionByProduct等）と
+   * 現在の実効生産能力のどちらを「現在の持続可能規模」の基準にするかを決める、
+   * 生産能力側への重み（0〜1。0=実績のみ、1=能力のみ）。実績は変動が大きく
+   * （新設会社のturn1は0等）、能力は据え置き型のため、両者を混合して急激な
+   * ブレを避ける。
+   */
+  readonly targetScaleCapacityWeightInBaseline: number;
+  /**
+   * Target Scaleに対する現四半期の実効営業能力（realistic salesの総量換算）を、
+   * 「Target Scale帯の範囲内」とみなす許容乖離（比率）。この範囲内であれば
+   * SALES_CAPACITY_WITHIN_TARGET_BANDとし、追加の採用/減員提案は行わない
+   * （三宅さんご指示§23 capacity bufferに対応する簡易版）。
+   */
+  readonly targetScaleWithinBandTolerance: number;
+
+  // --- 【Phase DIV-3新設・DIV-4で意味を変更】Standard AI配当ポリシー ---
+  /**
+   * 【Phase DIV-4】基準配当性向。Standard AIが「配当してよい」と判断した年度末（Q4）に、
+   * **直近確定四半期の当期純利益（flow）** の何割を配当するかの比率。
+   *
+   * 【DIV-3からの変更】DIV-3ではこの比率を`distributableEarnings`（game-start以降の
+   * 累計利益stock）へ掛けていた。それは「過去利益を毎四半期一定割合ずつ繰り返し
+   * 取り崩す」挙動になり、period payout policyの基準として正しくない（DIV-3
+   * ベンチマークでratio=10%以上が会社の運転資金を枯渇させることも実測された）。
+   * DIV-4では算定baseを当期純利益へ変更し、`distributableEarnings`は
+   * `computeMaxDividendUsd`経由の **上限** としてのみ使う。
+   *
+   * 【値の由来】DIV-4実装指示§6「Flow + annual frequencyへ変更後、15%を中心値として
+   * 再benchmark」に従い、10/15/20/25%（＋0%と、DIV-3暫定値5%のcontrol）を
+   * scripts/tsvLeaderboardBenchmark.ts（Benchmark 3〜5）で比較した。15%は
+   * 既存頑健性回帰CCI-9と同一条件の4seedすべてでPASSし、TSVもpayout ratioに対して
+   * 全社一様には上昇しない（支配戦略化していない）ことを確認した中心値である。
+   *
+   * 【この値は「配当額の上限」ではない】実際の配当額は、必ず
+   * finance/dividend.tsのcomputeMaxDividendUsd（＝min(Cash, distributableEarnings)、
+   * Playerとまったく同じ単一の会計ソース）でクランプされる。AI専用の上限は作らない。
+   *
+   * 【経営性格バイアスの適用先】ManagementProfile.dividendPropensityRatioは、
+   * 既存の他の比率バイアスとまったく同じ枠組み（±5%、最大±10%）で、この値に
+   * 乗算される（managementProfile.tsのderiveStandardAiParameters参照）。
+   *
+   * 【0にすると配当ポリシー自体が無効化される】ベンチマークのAI配当OFF側は、
+   * この値を0にすることで実現する（別のフラグ・別の分岐を増やさない）。
+   */
+  readonly dividendBasePayoutRatio: number;
+
+  /**
+   * 【Phase SAI-GROW-2】Growth Pressure / Adaptive Opportunity Share のパラメータ。
+   * 未指定なら GROWTH_PRESSURE_PARAMETERS_V1（＝adaptive share有効）。
+   * `adaptiveShareEnabled: false` を渡すと、機会shareが現行値に固定され
+   * GROW-1以前と完全に同一のCommercial判断になる（ベンチマーク比較用）。
+   */
+  readonly growthPressure?: GrowthPressureParameters;
+  /**
+   * 【PUBLIC-COMPETITOR-3】混雑した市場×商品を避ける強さ（0以上）。
+   *
+   * 市場配分の機会スコアに `1 / (1 + weight × max(0, 混雑度 - 1))` を掛ける。
+   * 混雑度が 1.0 以下（需要に対して提示が集中していない）のマスには一切影響せず、
+   * 1.0 を超えたぶんにだけ効く。
+   *
+   * **0 を指定すると、この機能を入れる前と完全に同一の配分になる**
+   * （補正係数が恒等的に 1 になるため）。混雑度が観測できないターン
+   * （crowding 無効の販売モデル・前期なし）も同じく無補正。
+   *
+   * 既定値 0.6 は「混雑度 1.5 のマスの機会スコアを約 77% に下げる」水準。
+   * 既存の供給圧力ブレーキ（growthPressure.supplyPressureFullBrake = 1.5）が
+   * 増設を止め始める水準と揃えてある。
+   */
+  readonly crowdingAvoidanceWeight: number;
 }
 
 /**
@@ -210,6 +395,7 @@ export const STANDARD_AI_PARAMETERS_V1: StandardAiParameters = {
 
   cashBufferQuarters: 0.6,
   voluntaryPrepaymentMultiple: 2.5,
+  crowdingAvoidanceWeight: 0.6,
   minimumCashBufferFloorUsd: 5_000_000,
   desiredTermQuarters: 4,
   defaultExpectedRawPriceUsdPerKg: 2.5,
@@ -219,7 +405,18 @@ export const STANDARD_AI_PARAMETERS_V1: StandardAiParameters = {
   capexSustainedUtilizationThreshold: 0.92,
   capexCurrentShortfallRatioThreshold: 1.05,
   capexCashSafetyMultiple: 1.75,
+  capexCashGateMode: "costBased",
+  capexCostSafetyRatio: 0.5,
   capexMaxLoanToSizeRatio: 1.5,
+  pdMechanizationMaxPaybackQuarters: 12,
+  vapProductDevelopmentMaxAffordabilityQuarters: 3,
+  vapProductDevelopmentMinHeadroomRatio: 0.1,
+  // 【Phase PC-2A新設】Intensity（0〜1）を単純に三分割（tertile）するしきい値。
+  // 実測データへの事後calibrationではなく、3要素平均という設計の対称性に基づく
+  // 素朴な既定値（指示§43相当「初回calibration禁止」の精神を踏襲）。
+  vapProductDevelopmentIntensityHighThreshold: 2 / 3,
+  vapProductDevelopmentIntensityMediumThreshold: 1 / 3,
+  qualityEquipmentNeedThreshold: 0.3,
 
   expectedAquacultureHarvestRatio: 0.9,
   aquacultureIntensity: 0.6,
@@ -232,6 +429,25 @@ export const STANDARD_AI_PARAMETERS_V1: StandardAiParameters = {
   severeCashPressureThreshold: 0.7,
 
   capexShortfallThresholdBiasByProduct: {},
+
+  targetScaleGrowthBandMultiplierByPosture: {
+    DEFENSIVE: { min: 0.9, preferred: 1.0, max: 1.1 },
+    BALANCED_GROWTH: { min: 1.0, preferred: 1.15, max: 1.35 },
+    AGGRESSIVE_GROWTH: { min: 1.1, preferred: 1.35, max: 1.6 },
+  },
+  // 【2026-08-05・三宅さんご指示§18対応】当初0.5（実績と能力の折半）としていたが、
+  // 実績側（lastQuarterActualProductionByProduct）は四半期ごとの変動が大きく、
+  // Target Scale Bandが毎期大きく動いてしまう（三宅さんご指示§18「Target Scaleは
+  // 毎期激しく変えない」に抵触する挙動が実測で確認された）。実効生産能力
+  // （effectiveCapacityByProduct）はcapex完了時以外変化しないため、これを基準の
+  // 主軸とすることでTarget Scale Bandの粘着性を構造的に確保する（1.0=能力のみ）。
+  targetScaleCapacityWeightInBaseline: 1.0,
+  targetScaleWithinBandTolerance: 0.05,
+
+
+  // 【Phase DIV-4】実装指示§6の中心値15%。Flow基準＋年1回へ変更したうえで
+  // 10/15/20/25%を再benchmarkし、CCI-9頑健性・支配戦略診断ともに問題ないことを確認済み。
+  dividendBasePayoutRatio: 0.15,
 };
 
 // ---------------------------------------------------------------------

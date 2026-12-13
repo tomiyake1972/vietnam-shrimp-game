@@ -63,8 +63,8 @@ import {
 import { allocateProductionPlans } from "../../lib/v2/production/allocation";
 import { calculateFactoryEffectiveCapacity } from "../../lib/v2/production/capacity";
 import { PRODUCTION_PARAMETERS_V1, ProductionParameters } from "../../lib/v2/production/parameters";
-import { CapexState } from "../../lib/v2/capex";
-import { applyCapexCapacityToFactories } from "../../lib/v2/capex/capacityEffect";
+import { CapexState, computeEffectiveFactories } from "../../lib/v2/capex";
+import type { FactoryLifecycleStateTable } from "../../lib/v2/capex/factoryLifecycle";
 import { formatHosoEqTons } from "../../lib/v2/industryLab/ui/formatters";
 import { CAPACITY_POOL_DESCRIPTIONS, CAPACITY_POOL_LABELS, CAPACITY_POOL_KEYS, CapacityPoolKey } from "./processingCapacityViewModel";
 import { PRODUCT_LABELS } from "./marketPriceViewModel";
@@ -79,9 +79,22 @@ export const FORECAST_HEADING_TEXT = "現在の入力に基づく処理見込み
 /** 名目能力→実効能力の計算式（画面・Excelの両方に明示する）。 */
 export const EFFECTIVE_CAPACITY_FORMULA_TEXT = "実効能力 ＝ 名目能力 × 基準稼働率 × 設備利用可能率";
 
+/**
+ * 【UI-CLARITY-2 D1】見込みの原料は「現時点の在庫」だけで計算する、という既存仕様の注記。
+ *
+ * 実機プレイテストで「原料在庫が0だと処理見込みが0tと出るが、実際には当期の
+ * 国内買付で生産できている」という指摘を受けた。見込みの計算方法（在庫のみを見る）は
+ * 仕様どおりで変更しないと決めたため（D1 案1）、代わりにこの注記を折りたたみの
+ * 中ではなく常に見える場所へ出す。以前は「計算方法」の details の中にあり、
+ * 開かないと読めなかった。
+ */
+export const RAW_MATERIAL_FORECAST_EXCLUSION_TEXT =
+  "この見込みの原料は「現時点の在庫」だけで計算しています。当期の国内買付・輸入到着ぶんは含みません" +
+  "（買付・入庫は四半期処理の中で確定するため）。実際の処理量はこの見込みより増えることがあります。";
+
 /** 優先順位の解釈（エンジン実装どおりの説明）。 */
 export const PRIORITY_RULE_TEXT =
-  "優先度は数字が小さいほど優先されます。同じ優先度の商品は先着順ではなく、希望量に比例して配分されます（水位法）。上位優先度で使い切らなかった能力だけが下位優先度へ回ります。";
+  "優先度は数字が小さいほど優先されます。同じ優先度の商品は先着順ではなく、希望量に比例して配分されます（少ない希望量から順に満たし、残りを比例配分する方式）。上位優先度で使い切らなかった能力だけが下位優先度へ回ります。";
 
 /** 能力プールが適用される順序（エンジン実装どおり。直感的な順序とは異なるため明示する）。 */
 export const CONSTRAINT_ORDER_TEXTS: readonly string[] = [
@@ -340,7 +353,11 @@ function sentenceFor(
   const head = role === "primary" ? "主因" : "補足要因";
   switch (reason) {
     case "rawMaterialShortage":
-      return `${head}: 原料在庫の配分が ${formatHosoEqTons(limitTons)} までのため、${formatHosoEqTons(reducedTons)} 不足`;
+      // 【UI-CLARITY-2】不足していることだけでなく、どこで解消できるかを書く。
+      return (
+        `${head}: 原料在庫の配分が ${formatHosoEqTons(limitTons)} までのため、${formatHosoEqTons(reducedTons)} 不足` +
+        `（PROCUREMENT で国内買付・輸入を増やすと解消します。当期の買付予定はこの見込みに含まれていません）`
+      );
     case "commonCapacityShortage":
       return `${head}: 共通処理能力の配分が ${formatHosoEqTons(limitTons)} までのため、${formatHosoEqTons(reducedTons)} 不足（優先度${priority}のため、より優先度の高い商品の配分後の残りを使用します）`;
     case "packagingCapacityShortage":
@@ -360,6 +377,13 @@ const SHARED_POOL_REASONS: readonly ProductionShortfallReason[] = [
 ];
 
 export interface BuildCompanyProcessingForecastInput {
+  /**
+   * 【ENG-FAC-1 read-path consistency】Factory lifecycle決定ログ（capex/factoryLifecycle.ts）。
+   * CompanyOwnState.factoryLifecycleState をそのまま渡すこと。省略時はlifecycleを一切
+   * 適用しない＝この機能の導入前と完全に同一の表示（既存呼び出し元との後方互換）。
+   * ここで status の独自判定は行わない（判定は computeEffectiveFactories の1箇所のみ）。
+   */
+  readonly factoryLifecycleState?: FactoryLifecycleStateTable;
   readonly companyId: CompanyId;
   /** ラボ作成時の静的な工場（capex加算前）。加算はこの関数の中で行う。 */
   readonly baseFactories: readonly Factory[];
@@ -381,7 +405,11 @@ export interface BuildCompanyProcessingForecastInput {
 export function buildCompanyProcessingForecast(input: BuildCompanyProcessingForecastInput): CompanyProcessingForecast {
   const params = input.params ?? PRODUCTION_PARAMETERS_V1;
   const companyBase = input.baseFactories.filter((f) => f.companyId === input.companyId);
-  const currentFactories = applyCapexCapacityToFactories(companyBase, input.capexState, input.period);
+  // 【Test15・develop/v2統合（Required fix 2）】唯一の計算箇所computeEffectiveFactories
+  // を使う（applyCapexCapacityToFactoriesだけだと、稼働開始済みの新設Factory向けの
+  // 生産計画・ワーカー配置が、下のfactoryById.has()フィルタで丸ごと除外されてしまい、
+  // 「新設工場へ入力しても処理見込みに反映されない」という不整合が生じるため）。
+  const currentFactories = computeEffectiveFactories(companyBase, input.capexState, input.period, input.factoryLifecycleState);
   const factoryById = new Map(currentFactories.map((f) => [f.factoryId, f]));
 
   const companyPlans = input.productionPlans.filter((p) => p.companyId === input.companyId && factoryById.has(p.factoryId));
@@ -481,7 +509,6 @@ export function buildCompanyProcessingForecast(input: BuildCompanyProcessingFore
   const caveatTexts: readonly string[] = [
     "この表は確定結果ではありません。現在の入力値をそのまま生産処理エンジンへ渡した場合の見込みです。",
     "生産希望量が0の行は生産計画として送信されないため、この表には出ません。",
-    "原料在庫は「現時点の在庫」で計算しています。当期の国内買付・輸入到着ぶんは、四半期処理の中で買付・入庫が確定してから原料在庫へ加わるため、この見込みには含まれていません（実際の処理量は増える可能性があります）。",
     PRIORITY_RULE_TEXT,
     YIELD_APPLICATION_TEXT,
   ];

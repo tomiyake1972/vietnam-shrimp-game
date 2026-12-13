@@ -27,6 +27,7 @@ import {
   PlayerScreenViewModel,
 } from "../../../../../../../../../../v2/company-lab/play/_lib/viewModel";
 import { generateStandardAiDecisionWithDiagnostics, StandardAiQuarterDiagnostics } from "../../../../../../../../../../lib/v2/companyLab/standardAi/policy";
+import { resolveStandardAiProfileForMode } from "../../../../../../../../../../lib/v2/companyLab/standardAi/orientationProfile";
 import { buildExplanationContext, ExplanationContext } from "../../../../../../../../../../lib/v2/companyLab/aiExplanation/buildExplanationContext";
 import { buildExplanationCacheKey, computeContextHash, loadCachedReport, saveReport, StoredExplanationReport } from "../../../../../../../../../../lib/v2/companyLab/aiExplanation/reportCache";
 import {
@@ -66,6 +67,16 @@ async function resolveRequestContext(
   if (loaded.kind === "notFound") {
     return { kind: "error", result: notFound(`会社ラボ "${labId}" が見つかりません。`) };
   }
+  if (loaded.kind === "error") {
+    // 【COMPANYLAB-DETAIL-LOAD-404-1】読み込み失敗を 404 と混同しない。
+    return {
+      kind: "error",
+      result: {
+        status: 500,
+        body: { error: { code: "COMPANY_LAB_LOAD_FAILED", message: `会社ラボ "${labId}" の読み込みに失敗しました（分類: ${loaded.reason}）。` } },
+      },
+    };
+  }
   const viewModel = loaded.viewModel;
 
   if (viewModel.playerCompanyId !== companyId) {
@@ -90,7 +101,19 @@ async function resolveRequestContext(
 
   const diagnostics: StandardAiQuarterDiagnostics =
     viewModel.aiProposalDiagnostics ??
-    generateStandardAiDecisionWithDiagnostics(viewModel.fixture, viewModel.ownState, viewModel.publicInfo, viewModel.period, viewModel.currentTurn).diagnostics;
+    // 【Phase SAI-5B】fallback生成もAI4社（decisionsProvider.ts）と同じ会社別paramsで行う。
+    generateStandardAiDecisionWithDiagnostics(
+      viewModel.fixture,
+      viewModel.ownState,
+      viewModel.publicInfo,
+      viewModel.period,
+      viewModel.currentTurn,
+      resolveStandardAiProfileForMode(viewModel.fixture.companyId, viewModel.standardAiProfileMode).params,
+      undefined,
+      undefined,
+      // 【#05 費用Projection接続】view-modelがRunのsnapshotから作った費用前提をそのまま使う。
+      viewModel.standardAiCostProjection
+    ).diagnostics;
 
   const context = buildExplanationContext({
     labId: viewModel.labId,
@@ -176,7 +199,8 @@ export async function handlePostAiExplanation(
   // フォールバック判断までにどれだけかかったか」をハンドラー側でも計測するもの。
   // API key・prompt本文などの機密情報は含めない（labId/companyId/turn/カテゴリ/経過時間のみ）。
   const claudeCallStartedAt = Date.now();
-  const generated = await generateManagementReport(context, anthropicClient);
+  // 【2026-08-08】contextHashを渡し、失敗ログからも入力を一意に辿れるようにする。
+  const generated = await generateManagementReport(context, anthropicClient, resolved.value.contextHash);
   const claudeCallElapsedMs = Date.now() - claudeCallStartedAt;
   console.log(
     `${logPrefix} Claude呼び出し完了 ok=${generated.ok}${generated.ok ? "" : ` category=${generated.errorCategory}`} elapsedMs=${claudeCallElapsedMs}`

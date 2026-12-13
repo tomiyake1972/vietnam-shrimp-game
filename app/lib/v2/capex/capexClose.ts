@@ -40,12 +40,20 @@ import {
   attemptPayment,
   buildPaymentQueue,
   evaluateProposal,
+  LEGACY_CONSTRUCTION_COST_POLICY,
+  type ConstructionCostPolicyInput,
+  hasActivePdMechanizationProjectForFactory,
+  hasActiveQualityControlEquipmentProjectForFactory,
   isActiveStatus,
   ProposalApprovalGate,
+  ProposalFactoryCountGate,
+  ProposalFactoryMechanizationGate,
   ProposalSpaceGate,
   replaceProject,
   validateResumeRequest,
 } from "./projectLifecycle";
+import { MAX_FACTORIES_PER_COMPANY, wouldExceedMaxFactories } from "./factoryConstruction";
+import type { FactoryLifecycleAdjustment } from "./factoryDisposal";
 import { CapexDecisionInput, CapexQuarterResult, CapexRejectedProposal, CapexValidationError, CapitalProject, CompanyCapexState } from "./types";
 
 export interface CloseQuarterWithCapexInput {
@@ -63,12 +71,78 @@ export interface CloseQuarterWithCapexInput {
   readonly decision: CapexDecisionInput;
   readonly approvalGate: ProposalApprovalGate;
   /**
-   * 【Phase 8D-3】当四半期の新規承認に使える工場スペース枠。
+   * 【ENG-DS2-COST-FOUNDATION-1】建設費算定方式（Scenario opt-in）。
+   * 省略時は "legacy-requested-cost"（現行挙動）。
+   */
+  readonly constructionCostPolicy?: ConstructionCostPolicyInput;
+  /**
+   * 【Phase 8D-3】当四半期の新規承認に使える工場スペース枠（全工場合計）。
    * 省略時はスペース判定を行わない（Phase 8D以前の呼び出し元・既存テストとの後方互換）。
+   * 【複数工場CAPEX Targeting修正】factorySpaceBudgetByFactoryが渡された場合は
+   * そちらが優先される（Factory単位の判定）。この会社合算値は、
+   * factorySpaceBudgetByFactoryを渡さない・単一工場企業の呼び出し元向けの
+   * 後方互換パスとしてのみ使う。
    */
   readonly factorySpaceBudget?: FactorySpaceApprovalBudget;
+  /**
+   * 【複数工場CAPEX Targeting修正・§10】Factoryごとの新規承認スペース枠
+   * （factoryId → 枠）。渡された場合、各提案は
+   * targetFactoryId（未設定ならprimaryFactoryId）に対応する枠だけを消費する
+   * （会社全体の合算では判定しない）。省略時はfactorySpaceBudget（会社合算）に
+   * フォールバックする。
+   */
+  readonly factorySpaceBudgetByFactory?: ReadonlyMap<string, FactorySpaceApprovalBudget>;
+  /**
+   * 【複数工場CAPEX Targeting修正】targetFactoryId未指定の提案が既定で対象とする
+   * Factory（＝主工場、factories先頭）。factorySpaceBudgetByFactoryを渡す場合は
+   * 必ず一緒に渡すこと（省略時はtargetFactoryId未指定の提案のスペース判定を
+   * 行わない＝無条件で通ってしまう）。
+   */
+  readonly primaryFactoryId?: string;
   /** スペース係数（省略時は FACTORY_SPACE_PARAMETERS_V1）。 */
   readonly factorySpaceParams?: FactorySpaceParameters;
+  /**
+   * 【ENG-FAC-1】Factory lifecycle（Mothball / Sale）の会計効果。
+   * 算出はcapex/factoryDisposal.tsのcomputeFactoryLifecycleAccountingが行い、
+   * ここでは受け取ってcloseFinancialQuarterへ素通しするだけ（再計算しない）。
+   * 省略時は本機能の導入前と完全に同一の挙動になる。
+   */
+  readonly factoryLifecycleAdjustment?: FactoryLifecycleAdjustment;
+  /**
+   * 【ENG-FAC-1】**当四半期の期首より前に**売却完了して会社BSから除却済みの
+   * Capital Project ID集合。既存資産の減価償却ベース復元
+   * （nonDepreciatingCapexGrossAtPeriodStartUsd）から除外する。
+   * 当四半期に売却完了する分はまだ期首BSに載っているため、ここには含めない。
+   */
+  readonly capexProjectIdsDerecognizedBeforePeriod?: ReadonlySet<string>;
+  /**
+   * 【ENG-FAC-1】**当四半期時点で**売却完了（SOLD）した工場へ帰属する
+   * Capital Project ID集合。当四半期の減価償却・固定保守費から除外する
+   * （実装指示§12「SOLD: depreciationなし」）。
+   */
+  readonly capexProjectIdsDerecognizedAsOfPeriod?: ReadonlySet<string>;
+  /**
+   * 【Test15新設】この会社の既存（静的fixture由来）工場数。newFactoryConstruction
+   * 提案の1社あたり工場数上限（capex/factoryConstruction.tsのMAX_FACTORIES_PER_COMPANY）
+   * 判定に使う。省略時は0扱い（Phase 8D以前の呼び出し元・既存テストとの後方互換。
+   * ただし省略するとnewFactoryConstructionを提案しても既存工場ぶんが数えられず
+   * 上限判定が甘くなるため、新工場建設を扱う呼び出し元は必ず渡すこと）。
+   */
+  readonly existingFactoryCount?: number;
+  /**
+   * 【ENG-FAC-1・実装指示§13】売却完了(SOLD)によって解放された工場スロットの内訳。
+   * capex/factoryConstruction.tsのcomputeFactorySlotReleaseが算出する。
+   * 省略時は解放なし（本機能の導入前と同一の挙動）。SALE_PENDINGは売却完了まで
+   * スロットを占有し続けるため、ここには現れない。
+   */
+  readonly factorySlotRelease?: { readonly soldBaselineFactoryCount: number; readonly soldNewFactoryIds: ReadonlySet<string> };
+  /**
+   * 【develop/v2統合・Phase2監査2-3】この会社の当四半期時点の実在Factory ID一覧
+   * （稼働開始済み新設Factoryを含む、呼び出し元がcomputeEffectiveFactories基準で
+   * 算出したもの）。pdMechanization提案のtargetFactoryIdが実在するかどうかの
+   * 判定に使う。省略時はこの判定を行わない（既存呼び出し元・既存テストとの後方互換）。
+   */
+  readonly validFactoryIds?: readonly string[];
 }
 
 export interface CloseQuarterWithCapexOutput {
@@ -125,27 +199,96 @@ export function closeQuarterWithCapex(
   // 再利用できず、翌四半期から解放される」。過剰承認を避ける安全側の挙動であり、
   // 意図した仕様である。
   const spaceParams = input.factorySpaceParams ?? FACTORY_SPACE_PARAMETERS_V1;
+  // 【複数工場CAPEX Targeting修正】factorySpaceBudgetByFactoryが渡されていれば
+  // Factoryごとに残枠を追跡する（承認するたびにその対象Factoryの枠だけを減らす）。
+  // 渡されていなければ、従来どおり会社合算の単一枠にフォールバックする。
+  const remainingSpaceUnitsByFactory = new Map<string, number>(
+    input.factorySpaceBudgetByFactory ? [...input.factorySpaceBudgetByFactory].map(([factoryId, budget]) => [factoryId, budget.remainingSpaceUnits]) : []
+  );
   let remainingSpaceUnits = input.factorySpaceBudget?.remainingSpaceUnits ?? 0;
+  const existingFactoryCount = input.existingFactoryCount ?? 0;
   const rejectedProposals: CapexRejectedProposal[] = [];
   let nextProjectSequence = prevCapexState.nextProjectSequence;
   decision.newProjectProposals.forEach((proposal, index) => {
     const activeCount = totalActiveProjects(projects);
     const projectId = `${companyId}-CAPEX-${nextProjectSequence}`;
     const requiredSpaceUnits = computeCandidateProjectSpaceUnits(proposal.projectType, params, spaceParams);
+    const resolvedFactoryId = proposal.targetFactoryId ?? input.primaryFactoryId;
+    const perFactoryBudget = resolvedFactoryId !== undefined ? input.factorySpaceBudgetByFactory?.get(resolvedFactoryId) : undefined;
     const spaceGate: ProposalSpaceGate | undefined =
-      input.factorySpaceBudget !== undefined
+      perFactoryBudget !== undefined
         ? {
             requiredSpaceUnits,
-            remainingSpaceUnits,
-            totalSpaceUnits: input.factorySpaceBudget.totalSpaceUnits,
+            remainingSpaceUnits: remainingSpaceUnitsByFactory.get(resolvedFactoryId!) ?? 0,
+            totalSpaceUnits: perFactoryBudget.totalSpaceUnits,
             epsilonSpaceUnits: spaceParams.epsilonSpaceUnits,
           }
+        : input.factorySpaceBudget !== undefined
+          ? {
+              requiredSpaceUnits,
+              remainingSpaceUnits,
+              totalSpaceUnits: input.factorySpaceBudget.totalSpaceUnits,
+              epsilonSpaceUnits: spaceParams.epsilonSpaceUnits,
+            }
+          : undefined;
+    // 【Test15新設】newFactoryConstruction提案のみ、1社あたり工場数上限を判定する。
+    // projectsは同一四半期内の直前までの承認をすでに反映済みのため（`projects = [...projects, outcome.approved]`で
+    // 逐次更新）、同じ四半期に複数のnewFactoryConstructionを提案しても正しく積み上がる。
+    const factoryCountGate: ProposalFactoryCountGate | undefined =
+      proposal.projectType === "newFactoryConstruction"
+        ? {
+            wouldExceedMax: wouldExceedMaxFactories(existingFactoryCount, projects, input.factorySlotRelease),
+            maxFactoriesPerCompany: MAX_FACTORIES_PER_COMPANY,
+          }
         : undefined;
-    const outcome = evaluateProposal(companyId, proposal, activeCount, input.approvalGate, params, period, projectId, index + 1, spaceGate);
+    // 【Test15新設、複数工場CAPEX Targeting修正で全案件種別のtargetFactoryExists判定へ拡張】
+    // hasActiveProjectForSameFactory（同一Factoryへの重複進行）はpdMechanization固有の
+    // ルールのままだが、targetFactoryExists（存在しないFactoryへの投資を拒否する）は
+    // targetFactoryIdを持つ提案であれば種別を問わず判定する。
+    // projectsは同一四半期内の直前までの承認をすでに反映済みのため、同じ四半期に
+    // 同じFactoryへ2件提案しても2件目は正しく拒否される。
+    // 【QI-I1最終化】qualityControlEquipmentはtargetFactoryId省略時に主工場
+    // （input.primaryFactoryId）を暗黙の対象とする既存規約があるため、重複投資判定は
+    // resolvedFactoryId（targetFactoryId ?? primaryFactoryId）基準で行う。pdMechanization
+    // はtargetFactoryIdが必須のため、この一般化による挙動変化はない。
+    const mechanizationGate: ProposalFactoryMechanizationGate | undefined =
+      resolvedFactoryId !== undefined
+        ? {
+            hasActiveProjectForSameFactory:
+              proposal.projectType === "pdMechanization"
+                ? hasActivePdMechanizationProjectForFactory(projects, resolvedFactoryId)
+                : proposal.projectType === "qualityControlEquipment"
+                  ? hasActiveQualityControlEquipmentProjectForFactory(projects, resolvedFactoryId, input.primaryFactoryId)
+                  : false,
+            // 【develop/v2統合・Phase2監査2-3】validFactoryIdsが渡されている場合だけ判定する
+            // （省略時はundefinedのまま＝評価しない。既存呼び出し元との後方互換）。
+            ...(input.validFactoryIds !== undefined && proposal.targetFactoryId !== undefined
+              ? { targetFactoryExists: input.validFactoryIds.includes(proposal.targetFactoryId) }
+              : {}),
+          }
+        : undefined;
+    const outcome = evaluateProposal(
+      companyId,
+      proposal,
+      activeCount,
+      input.approvalGate,
+      params,
+      period,
+      projectId,
+      index + 1,
+      spaceGate,
+      factoryCountGate,
+      mechanizationGate,
+      input.constructionCostPolicy ?? LEGACY_CONSTRUCTION_COST_POLICY
+    );
     if ("approved" in outcome) {
       projects = [...projects, outcome.approved];
       nextProjectSequence += 1;
-      remainingSpaceUnits -= requiredSpaceUnits;
+      if (perFactoryBudget !== undefined && resolvedFactoryId !== undefined) {
+        remainingSpaceUnitsByFactory.set(resolvedFactoryId, (remainingSpaceUnitsByFactory.get(resolvedFactoryId) ?? 0) - requiredSpaceUnits);
+      } else {
+        remainingSpaceUnits -= requiredSpaceUnits;
+      }
     } else {
       rejectedProposals.push(outcome.rejected);
     }
@@ -171,20 +314,28 @@ export function closeQuarterWithCapex(
 
   // --- 6. 期末建設中勘定・非減価償却対象額 ---
   const endingConstructionInProgressUsd = projects.filter((p) => isActiveStatus(p.status)).reduce((s, p) => s + p.cumulativePaidUsd, 0);
+  // 【ENG-FAC-1】過去の四半期に売却完了して会社BSから除却済みの資産は、この復元式から
+  // 除外する（除外しないと、既に存在しない資産ぶんだけ既存資産の償却ベースが目減りする）。
+  const derecognizedBeforePeriod = input.capexProjectIdsDerecognizedBeforePeriod;
   const nonDepreciatingCapexGrossAtPeriodStartUsd = prevCapexState.portfolio.projects
     .filter((p) => p.status === "completed")
+    .filter((p) => !(derecognizedBeforePeriod?.has(p.projectId) ?? false))
     .reduce((s, p) => s + (p.capitalizedAmountUsd ?? 0), 0);
+  // 【ENG-FAC-1】売却完了した工場へ帰属する資産は、当四半期から減価償却・固定保守費の
+  // 対象外になる。
+  const derecognizedAsOfPeriod = input.capexProjectIdsDerecognizedAsOfPeriod;
+  const projectsStillOwned = derecognizedAsOfPeriod ? projects.filter((p) => !derecognizedAsOfPeriod.has(p.projectId)) : projects;
 
   // --- 6.5. 【Phase 8B-2B、Phase 8B-2Cでコンポーネント別に変更】当期の新規capex
   //          資産の建物・機械別減価償却費・固定保守費 ---
   // 当四半期に完成した案件はoperationalStartPeriodが必ず翌四半期以降になるため
   // （completedPeriodの翌四半期＋readiness）、支払処理後のprojects（=completed
   // 判定済み）を使っても、当期完成分がここで誤って計上されることはない。
-  const capexDepreciation = computeCapexComponentDepreciationUsd(projects, params, period);
+  const capexDepreciation = computeCapexComponentDepreciationUsd(projectsStillOwned, params, period);
   const capexAssetsDepreciationUsd = capexDepreciation.totalUsd;
   const capexAssetsBuildingDepreciationUsd = capexDepreciation.buildingUsd;
   const capexAssetsMachineryDepreciationUsd = capexDepreciation.machineryUsd;
-  const capexMaintenanceCostUsd = computeCapexMaintenanceCostUsd(projects, params, period);
+  const capexMaintenanceCostUsd = computeCapexMaintenanceCostUsd(projectsStillOwned, params, period);
 
   const capexAdjustment: CapexAdjustment = {
     capexPaymentCashUsd: totalPaidThisQuarterUsd,
@@ -210,7 +361,15 @@ export function closeQuarterWithCapex(
   };
 
   // --- 8. 三段目のclosefinancialQuarter呼び出し（最終PL/BS/CF） ---
-  const passThree = closeFinancialQuarter(input.prevFinanceState, input.actuals, financeParams, processingRateByProduct, reconstructedFinancing, capexAdjustment);
+  const passThree = closeFinancialQuarter(
+    input.prevFinanceState,
+    input.actuals,
+    financeParams,
+    processingRateByProduct,
+    reconstructedFinancing,
+    capexAdjustment,
+    input.factoryLifecycleAdjustment
+  );
 
   const nextCapexState: CompanyCapexState = {
     companyId,

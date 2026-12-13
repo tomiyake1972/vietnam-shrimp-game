@@ -6,6 +6,7 @@
 // CapexAdjustment組み立て）はcapexClose.tsが行う。
 
 import { PeriodV2 } from "../core/period";
+import type { ConstructionCostPolicyId } from "../scenario/types";
 import { CompanyId } from "../sales/types";
 import { CapexParameters, CapexProjectTemplate } from "./parameters";
 import {
@@ -60,6 +61,62 @@ export function formatSpaceShortageReason(gate: ProposalSpaceGate): string {
 }
 
 /**
+ * 【Test15新設】新工場建設（newFactoryConstruction）専用の工場数上限ゲート。
+ * 呼び出し側（capexClose.ts）が、この提案を承認すると会社の工場数（既存工場＋
+ * 取消以外のnewFactoryConstruction案件）が上限を超えるかどうかを事前に判定して渡す。
+ * newFactoryConstruction以外の提案には一切関係しない（gate自体を渡さなければ判定しない）。
+ */
+export interface ProposalFactoryCountGate {
+  /** この提案を承認すると工場数が上限を超えるか（capex/factoryConstruction.tsのwouldExceedMaxFactoriesの結果）。 */
+  readonly wouldExceedMax: boolean;
+  /** 拒否理由の説明文に使う上限値。 */
+  readonly maxFactoriesPerCompany: number;
+}
+
+/**
+ * 【Test15新設】pdMechanization（PD省人化投資）専用の工場単位ゲート。
+ * 「1つのFactoryには同時に1件のPD省人化投資しか進行できない」を判定する。
+ * 呼び出し側（capexClose.ts）が、その会社の現在の案件一覧（同一四半期内で
+ * すでに承認した分を含む）を渡す。
+ */
+export interface ProposalFactoryMechanizationGate {
+  /** すでに同じFactoryを対象とする、取消・完成以外（＝進行中）のpdMechanization案件が存在するか。 */
+  readonly hasActiveProjectForSameFactory: boolean;
+  /**
+   * 【develop/v2統合・Phase2監査2-3】targetFactoryIdが、この会社の当四半期時点の
+   * 実在Factory（稼働開始済み新設Factoryを含む、computeEffectiveFactories基準）に
+   * 実在するか。省略時（呼び出し元が渡さない場合）は既存挙動どおり判定しない
+   * （後方互換。既存テストを壊さない）。falseの場合、存在しないFactoryIDへの
+   * 投資提案を拒否理由つきで却下する（例外は投げない。他の拒否理由と同じ扱い）。
+   */
+  readonly targetFactoryExists?: boolean;
+}
+
+/** 特定Factoryに、進行中（approved/underConstruction/suspended）のpdMechanization案件が既に存在するか判定する。 */
+export function hasActivePdMechanizationProjectForFactory(portfolio: readonly CapitalProject[], targetFactoryId: string): boolean {
+  return portfolio.some((p) => p.projectType === "pdMechanization" && p.targetFactoryId === targetFactoryId && isActiveStatus(p.status));
+}
+
+/**
+ * 【QI-I1最終化】特定Factoryに、qualityControlEquipment案件が既に「稼働中（completed）」
+ * または「導入進行中（approved/underConstruction/suspended）」のいずれかの状態で
+ * 存在するか判定する（＝取消以外はすべて重複投資とみなす。PD省人化と異なり、
+ * 稼働完了後の同一Factoryへの再投資も禁止するのが#04の最終判断のため、
+ * isActiveStatusではなくstatus !== "cancelled"で判定する）。
+ * 案件のtargetFactoryIdが未指定（省略時は主工場を対象とする既存規約）の場合は
+ * primaryFactoryIdで補って比較する。
+ */
+export function hasActiveQualityControlEquipmentProjectForFactory(
+  portfolio: readonly CapitalProject[],
+  targetFactoryId: string,
+  primaryFactoryId?: string
+): boolean {
+  return portfolio.some(
+    (p) => p.projectType === "qualityControlEquipment" && (p.targetFactoryId ?? primaryFactoryId) === targetFactoryId && p.status !== "cancelled"
+  );
+}
+
+/**
  * 1件の新規提案を評価する。承認条件（実装指示§12。会社IDでの特殊扱いは
  * 一切行わない。財務・信用診断だけで判定する）:
  *   - 銀行引受停止・重大資金繰り不安（前期末までの情報のみ）の会社は新規承認しない。
@@ -71,6 +128,95 @@ export function formatSpaceShortageReason(gate: ProposalSpaceGate): string {
  * （会社の資金繰り・信用状態による拒否はここでは通常の業務上の判断であり、
  * 例外ではない。docs/v2/CAPITAL_INVESTMENT_ARCHITECTURE_v0.1.md §エラー処理方針参照）。
  */
+/**
+ * 【ENG-DS2-COST-FOUNDATION-1】建設費算定の入力。
+ *
+ * 省略時（＝どの呼び出し元も渡さない場合）は必ず "legacy-requested-cost" として
+ * 扱われ、現行挙動と完全に一致する。
+ */
+export interface ConstructionCostPolicyInput {
+  readonly policy: ConstructionCostPolicyId;
+  /**
+   * 承認Turnの建設費指数。policy が "indexed-required-cost-v1" のときだけ使う。
+   * 指数の解決は scenario/costIndex.ts が唯一のSSoTであり、ここでは受け取るだけ
+   * （この関数の中で再度指数を掛けることはしない＝二重適用が構造的に起こらない）。
+   */
+  readonly constructionCostIndex: number;
+}
+
+/** 承認額の確定結果（診断用に内訳を返す）。 */
+export interface ResolvedProjectBudget {
+  readonly policy: ConstructionCostPolicyId;
+  readonly standardBudgetUsd: number;
+  readonly constructionCostIndex: number;
+  /** standardBudgetUsd × constructionCostIndex（legacy policy では standardBudgetUsd と同値）。 */
+  readonly indexedRequiredProjectCostUsd: number;
+  readonly requestedBudgetUsd: number | undefined;
+  /** 確定した承認額。undefined なら申請額不足で拒否する。 */
+  readonly approvedBudgetUsd: number | undefined;
+  readonly insufficientRequest: boolean;
+}
+
+/** 申請額と必要工事費の比較に使う許容誤差（USD）。 */
+const BUDGET_COMPARISON_EPSILON_USD = 1e-6;
+
+/**
+ * 【ENG-DS2-COST-FOUNDATION-1】建設費算定方式に従って承認額を確定する唯一の関数。
+ *
+ * "legacy-requested-cost"（既定）
+ *   approvedBudgetUsd = requestedBudgetUsd ?? standardBudgetUsd
+ *   安値申請の扱いも含め、現行挙動を一切変更しない。
+ *
+ * "indexed-required-cost-v1"
+ *   indexedRequiredProjectCost = standardBudgetUsd × constructionCostIndex
+ *   requestedBudgetUsd は「支払意思上限」であり、工事原価ではない。
+ *     未指定                             → approved = indexedRequiredProjectCost
+ *     requested >= indexedRequiredCost   → approved = indexedRequiredProjectCost
+ *     requested <  indexedRequiredCost   → 申請額不足として拒否
+ *   指数は standardBudgetUsd へ**1回だけ**掛かる。requestedBudgetUsd へは
+ *   決して掛けないため index² の二重適用は起こらない。また approved が
+ *   requested を上回ることも下回ることもない形（常に必要工事費）に固定されるため、
+ *   Player / LLM / Standard AI / 診断入力のどの入口からも指数を回避できない。
+ */
+export function resolveProjectBudget(
+  template: CapexProjectTemplate,
+  requestedBudgetUsd: number | undefined,
+  costPolicy: ConstructionCostPolicyInput
+): ResolvedProjectBudget {
+  const standardBudgetUsd = template.standardBudgetUsd;
+  if (costPolicy.policy === "indexed-required-cost-v1") {
+    const indexedRequiredProjectCostUsd = standardBudgetUsd * costPolicy.constructionCostIndex;
+    const insufficientRequest =
+      requestedBudgetUsd !== undefined && requestedBudgetUsd < indexedRequiredProjectCostUsd - BUDGET_COMPARISON_EPSILON_USD;
+    return {
+      policy: costPolicy.policy,
+      standardBudgetUsd,
+      constructionCostIndex: costPolicy.constructionCostIndex,
+      indexedRequiredProjectCostUsd,
+      requestedBudgetUsd,
+      approvedBudgetUsd: insufficientRequest ? undefined : indexedRequiredProjectCostUsd,
+      insufficientRequest,
+    };
+  }
+  // legacy-requested-cost: 現行挙動そのまま。
+  const approved = requestedBudgetUsd ?? standardBudgetUsd;
+  return {
+    policy: "legacy-requested-cost",
+    standardBudgetUsd,
+    constructionCostIndex: 1,
+    indexedRequiredProjectCostUsd: standardBudgetUsd,
+    requestedBudgetUsd,
+    approvedBudgetUsd: approved,
+    insufficientRequest: false,
+  };
+}
+
+/** 呼び出し元が建設費方式を渡さない場合の既定（＝現行挙動）。 */
+export const LEGACY_CONSTRUCTION_COST_POLICY: ConstructionCostPolicyInput = {
+  policy: "legacy-requested-cost",
+  constructionCostIndex: 1,
+};
+
 export function evaluateProposal(
   companyId: CompanyId,
   proposal: CapexProjectProposalInput,
@@ -80,13 +226,23 @@ export function evaluateProposal(
   period: PeriodV2,
   projectId: string,
   priority: number,
-  spaceGate?: ProposalSpaceGate
+  spaceGate?: ProposalSpaceGate,
+  factoryCountGate?: ProposalFactoryCountGate,
+  mechanizationGate?: ProposalFactoryMechanizationGate,
+  /**
+   * 【ENG-DS2-COST-FOUNDATION-1】建設費算定方式。省略時は現行挙動
+   * （legacy-requested-cost）であり、既存の呼び出し元・既存テストに影響しない。
+   */
+  costPolicy: ConstructionCostPolicyInput = LEGACY_CONSTRUCTION_COST_POLICY
 ): { readonly approved: CapitalProject } | { readonly rejected: CapexRejectedProposal } {
   const template: CapexProjectTemplate | undefined = params.templatesByType[proposal.projectType];
   if (!template) {
     throw new CapexValidationError(`未知の投資案件種別です: ${proposal.projectType}`);
   }
-  const requestedBudgetUsd = proposal.requestedBudgetUsd ?? template.standardBudgetUsd;
+  const resolvedBudget = resolveProjectBudget(template, proposal.requestedBudgetUsd, costPolicy);
+  // 拒否理由DTO・既存の妥当性検証は「申請として評価された金額」を対象にする。
+  // legacy では従来どおり requested ?? standard、indexed では必要工事費。
+  const requestedBudgetUsd = resolvedBudget.approvedBudgetUsd ?? resolvedBudget.indexedRequiredProjectCostUsd;
 
   const reasons: string[] = [];
   if (gate.severelyDistressed) {
@@ -101,11 +257,54 @@ export function evaluateProposal(
   if (!Number.isFinite(requestedBudgetUsd) || requestedBudgetUsd <= 0) {
     reasons.push(`要求予算が不正です（有限の正数である必要があります。受け取った値: ${requestedBudgetUsd}）。`);
   }
+  // 【ENG-DS2-COST-FOUNDATION-1・indexed-required-cost-v1】申請額（支払意思上限）が
+  // 当Turnの必要工事費に満たない提案は拒否する。旧価格を申請して指数を回避することを
+  // 構造的に不可能にする（承認されるか、拒否されるかのどちらかしかない）。
+  if (resolvedBudget.insufficientRequest) {
+    reasons.push(
+      `申請額(${resolvedBudget.requestedBudgetUsd})が当Turnの必要工事費(${resolvedBudget.indexedRequiredProjectCostUsd}` +
+        ` = 標準投資額${resolvedBudget.standardBudgetUsd} × 建設費指数${resolvedBudget.constructionCostIndex})に満たないため承認しない。`
+    );
+  }
   // 【Phase 8D-3】工場スペース不足は「不可能な案件を正常な案件として確定しない」ための
   // 承認拒否である。例外ではなく理由つきの拒否として返す（既存の資金繰り・案件数上限と
   // 同じ扱い。docs/v2/CAPITAL_INVESTMENT_ARCHITECTURE_v0.1.md §エラー処理方針）。
   if (spaceGate !== undefined && spaceGate.requiredSpaceUnits > spaceGate.remainingSpaceUnits + spaceGate.epsilonSpaceUnits) {
     reasons.push(formatSpaceShortageReason(spaceGate));
+  }
+  // 【Test15新設】新工場建設のみ、1社あたり最大工場数の上限（既存工場＋取消以外の
+  // newFactoryConstruction案件の合計、capex/factoryConstruction.ts参照）で拒否する。
+  if (factoryCountGate !== undefined && factoryCountGate.wouldExceedMax) {
+    reasons.push(`工場数が上限(${factoryCountGate.maxFactoriesPerCompany})に達しているため、新工場建設の新規承認を見送り。`);
+  }
+  // 【Test15新設】pdMechanizationはtargetFactoryIdが必須（工場単位の投資のため）。
+  if (proposal.projectType === "pdMechanization" && !proposal.targetFactoryId) {
+    reasons.push("PD省人化投資は対象Factory（targetFactoryId）の指定が必須です。");
+  }
+  // 【Test15新設】同一Factoryに進行中のpdMechanization案件が既にある場合は拒否する
+  // （1工場につき同時に1件まで）。
+  if (proposal.projectType === "pdMechanization" && mechanizationGate?.hasActiveProjectForSameFactory) {
+    reasons.push(`工場"${proposal.targetFactoryId}"には既に進行中のPD省人化投資があるため、新規承認を見送り。`);
+  }
+  // 【QI-I1最終化】同一FactoryにqualityControlEquipmentが既に「稼働中」または
+  // 「導入進行中」の場合は、新規の同種案件を拒否する（1工場につき同時に1件まで。
+  // targetFactoryId省略時は主工場が対象となる既存規約のため、拒否理由の文言も
+  // それに合わせる）。
+  if (proposal.projectType === "qualityControlEquipment" && mechanizationGate?.hasActiveProjectForSameFactory) {
+    reasons.push(
+      `工場"${proposal.targetFactoryId ?? "(主工場)"}"には既に稼働中または導入進行中の品質管理設備投資があるため、新規承認を見送り。`
+    );
+  }
+  // 【develop/v2統合・Phase2監査2-3、複数工場CAPEX Targeting修正で全案件種別へ拡張】
+  // targetFactoryIdが実在しないFactoryを指す提案は拒否する（存在しないFactoryへの
+  // 投資が承認され、支払だけ発生して効果が永久に発現しない、という静かな不整合を
+  // 防ぐ）。当初はpdMechanizationのみの判定だったが、targetFactoryIdは他の
+  // Factory-specific CAPEX（common processing/freezing/HOSO・PD・VAP line等）でも
+  // 使えるようになったため、projectTypeを問わずtargetFactoryIdが指定された提案
+  // すべてに適用する。mechanizationGate.targetFactoryExistsが省略された呼び出し元
+  // （後方互換）では、この判定自体を行わない。
+  if (proposal.targetFactoryId !== undefined && mechanizationGate?.targetFactoryExists === false) {
+    reasons.push(`対象Factory"${proposal.targetFactoryId}"はこの会社に存在しないため、新規承認を見送り。`);
   }
 
   if (reasons.length > 0) {
@@ -134,6 +333,12 @@ export function evaluateProposal(
     approvedPeriod: period,
     priority: proposal.priority ?? priority,
     ...(template.futureCapacityEffect !== undefined ? { futureCapacityEffect: template.futureCapacityEffect } : {}),
+    // 【Test15新設】newFactoryConstruction案件のみ、新設Factory合成用の情報を
+    // 承認時にテンプレートからスナップショットする（他の案件種別は常にundefined）。
+    ...(template.newFactoryEffect !== undefined ? { newFactoryEffect: template.newFactoryEffect } : {}),
+    // 【Test15新設】pdMechanization等、特定Factoryを対象とする案件のtargetFactoryIdを
+    // 承認時にスナップショットする。
+    ...(proposal.targetFactoryId !== undefined ? { targetFactoryId: proposal.targetFactoryId } : {}),
     lastDiagnosticReasons: ["承認され、着工待ち（当四半期の支払処理で初回支払を試行する）。"],
   };
   return { approved };

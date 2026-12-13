@@ -14,11 +14,17 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { unwrapUnit } from "../../../lib/v2/core/units";
+import { unwrapUnit, hosoEqTons } from "../../../lib/v2/core/units";
 import { DEMAND_MARKET_IDS } from "../../../lib/v2/market/types";
 import { generateAutoPolicyDecision } from "../../../lib/v2/companyLab/autoPolicy";
-import { runCompanyLabWithAutoPolicyForAllCompanies } from "../../../lib/v2/companyLab/runner";
-import { CompanyLabConfig } from "../../../lib/v2/companyLab/types";
+import {
+  runCompanyLabWithAutoPolicyForAllCompanies,
+  initializeCompanyLab,
+  buildCompanyOwnState,
+  buildPublicMarketInfo,
+  advanceCompanyLabQuarter,
+} from "../../../lib/v2/companyLab/runner";
+import { CompanyLabConfig, CompanyDecisionInput } from "../../../lib/v2/companyLab/types";
 import {
   buildCompanyComparisonRows,
   buildCompetitivenessExplanationRows,
@@ -87,9 +93,28 @@ test("受入確認V-3: buildCompetitivenessExplanationRowsのcompetitivenessWeig
       assert.ok(entry, "対応するCompanyAllocationEntryが見つかる");
       assert.equal(row.competitivenessWeight, entry!.competitivenessWeight);
       assert.equal(row.allocatedQuantity, unwrapUnit(entry!.allocatedQuantity));
-      // 内訳5項目の合計は必ずcompetitivenessWeightと一致する（sales/allocation.tsの保証）。
-      const sum = row.priceContribution + row.coverageContribution + row.relationshipContribution + row.qualityContribution + row.deliveryReliabilityContribution;
-      assert.equal(sum, row.competitivenessWeight);
+      // 【ENG-SALES-PARAM-SSOT-2】以前はここで「内訳5項目の合計＝competitivenessWeight」を
+      // 課していたが、これは salesBase / vapCapability のウェイトが常に 0 だった時期の前提。
+      // SalesParameters の伝播修正により、既定 Scenario でも vapCapability ウェイト 0.08 が
+      // 実際に効くようになったため、5項目だけでは合計に届かない（VAP entry で顕著）。
+      // sales/allocation.ts::sumCompetitivenessContributions が保証しているのは
+      // **7項目すべての合計**なので、そちらを不変条件として課す。
+      const b = entry!.competitivenessBreakdown;
+      const sum =
+        b.priceContribution +
+        b.coverageContribution +
+        b.relationshipContribution +
+        b.qualityContribution +
+        b.deliveryReliabilityContribution +
+        b.salesBaseContribution +
+        b.vapCapabilityContribution;
+      assert.equal(sum, entry!.competitivenessWeight);
+      // ViewModel が写している5項目は、エンジンの内訳とビット単位で一致していること。
+      assert.equal(row.priceContribution, b.priceContribution);
+      assert.equal(row.coverageContribution, b.coverageContribution);
+      assert.equal(row.relationshipContribution, b.relationshipContribution);
+      assert.equal(row.qualityContribution, b.qualityContribution);
+      assert.equal(row.deliveryReliabilityContribution, b.deliveryReliabilityContribution);
     }
   }
 });
@@ -144,24 +169,82 @@ test("受入確認V-6: 重大品質事故が発生した会社×商品では、h
 
 // --- 6: 生産ゼロ時に誤った事故警告を出さない ---
 
-test("受入確認V-7: turn1でMASSのvap/pd生産が0の場合、hasProduction=falseになり、hasMajorIncident=false・saleableRecoveryRatio=undefinedになる（誤った事故検出をしない）", () => {
-  const result = runAllAuto(baseConfig({ turns: 1 }));
-  const record = result.history[0];
-  const massSummary = findCompanySummary(record, "MASS")!;
-  assert.equal(unwrapUnit(massSummary.vapProduced), 0);
-  assert.equal(unwrapUnit(massSummary.pdProduced), 0);
+/**
+ * 【2026-08-08・Test16】旧版は「turn1でMASSのvap/pd生産が0であること」を前提にしていた。
+ * これはMASSの旧初期capacity（VAP 2,000 / PD 6,000）にたまたま依存した条件であり、
+ * Test16の能力再設計で成立しなくなった。
+ *
+ * このテストが本当に守りたいのは
+ *   「生産量が0の商品では、誤って品質事故を検出しない
+ *     （hasProduction=false / hasMajorIncident=false / saleableRecoveryRatio=undefined）」
+ * であって、どの会社のどの商品が0になるかではない。
+ *
+ * そこで特定の会社・商品を固定するのをやめ、**その四半期に実際に生産量が0だった
+ * 全ての会社×商品**について不変条件を検証する形へ変更した。
+ * Standard AIやcapacityを歪めて無理に0を作ることはしない（指示2）。
+ */
 
-  const rows = buildProductQualityRows(record, "MASS");
-  const vapRow = rows.find((r) => r.product === "vap")!;
-  const pdRow = rows.find((r) => r.product === "pd")!;
-  for (const row of [vapRow, pdRow]) {
-    assert.equal(row.hasProduction, false);
-    assert.equal(row.hasMajorIncident, false);
-    assert.equal(row.majorIncidentCount, 0);
-    assert.equal(row.saleableRecoveryRatio, undefined);
-    assert.equal(row.originalProductionQuantity, 0);
-    assert.equal(row.discardQuantity, 0);
+/**
+ * VAP加工能力を全社・全工場で0にした専用fixtureで1四半期だけ回す。
+ * VAPは構造的に生産できないため、生産量0の行が必ず存在する。
+ */
+function runWithZeroVapCapacity() {
+  const cfg = baseConfig({ turns: 1 });
+  const { state: initialState, fixtures: baseFixtures } = initializeCompanyLab(cfg);
+  const fixtures = baseFixtures.map((f) => ({
+    ...f,
+    factories: f.factories.map((factory) => ({ ...factory, vapCapacity: hosoEqTons(0) })),
+  }));
+  const publicInfo = buildPublicMarketInfo(initialState);
+  const decisions: Record<string, CompanyDecisionInput> = {};
+  for (const fixture of fixtures) {
+    const ownState = buildCompanyOwnState(initialState, fixture);
+    decisions[fixture.companyId] = generateAutoPolicyDecision(fixture, ownState, publicInfo, initialState.currentPeriod, 1);
   }
+  const next = advanceCompanyLabQuarter(initialState, fixtures, decisions);
+  return next.history[0];
+}
+
+test("受入確認V-7: 生産量が0の商品では誤った品質事故検出をしない（hasProduction=false・事故0・回収率undefined）", () => {
+  // 【専用fixtureへ分離した理由（2026-08-09・Test16）】
+  // 以前は「turn1では偶然VAP等の生産が0になる」というゲーム初期条件に依存していた。
+  // 段階Cの能力再設計、および domesticPurchaseCashAllocationRatio を1.0にして
+  // 原料が回るようになった結果、turn1でも全商品が生産されるようになり、
+  // 検証対象そのものが消えた。
+  //
+  // このテストが守るのは「生産量0の行で誤検出しない」ことであって、
+  // 「初期条件で何かが0になる」ことではない。そこで**VAP能力を0にした専用fixture**を
+  // 与え、生産量0を構造的に保証する。ゲームの初期値がこの先どう変わっても壊れない。
+  const record = runWithZeroVapCapacity();
+
+  let zeroProductionRowCount = 0;
+  for (const companyId of ["BAL", "MASS", "JPQ", "VAP", "CONSV"] as const) {
+    const summary = findCompanySummary(record, companyId);
+    if (!summary) continue;
+    const producedByProduct = {
+      hoso: unwrapUnit(summary.hosoProduced),
+      pd: unwrapUnit(summary.pdProduced),
+      vap: unwrapUnit(summary.vapProduced),
+    } as const;
+    const rows = buildProductQualityRows(record, companyId);
+    for (const row of rows) {
+      if (producedByProduct[row.product] !== 0) continue;
+      zeroProductionRowCount += 1;
+      assert.equal(row.hasProduction, false, `${companyId}/${row.product}: 生産0ならhasProduction=false`);
+      assert.equal(row.hasMajorIncident, false, `${companyId}/${row.product}: 生産0なら事故なし`);
+      assert.equal(row.majorIncidentCount, 0, `${companyId}/${row.product}: 生産0なら事故件数0`);
+      assert.equal(row.saleableRecoveryRatio, undefined, `${companyId}/${row.product}: 生産0なら回収率はundefined`);
+      assert.equal(row.originalProductionQuantity, 0, `${companyId}/${row.product}: 生産0なら元数量0`);
+      assert.equal(row.discardQuantity, 0, `${companyId}/${row.product}: 生産0なら廃棄0`);
+    }
+  }
+
+  // 検証対象が1件も無いと、このテストは何も確かめないまま通ってしまう。
+  // turn1で生産0の商品が存在しなくなった場合は、能力設計が変わった合図なので気づけるようにする。
+  assert.ok(
+    zeroProductionRowCount > 0,
+    "VAP能力を0にしたのに生産量0の会社×商品が1件も無い（専用fixtureが効いていない）"
+  );
 });
 
 // --- 11: 5社比較で会社と数値の対応がずれない ---

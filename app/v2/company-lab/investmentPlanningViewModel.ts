@@ -40,7 +40,9 @@ import {
   SpaceConsumingPoolKey,
 } from "../../lib/v2/production/factorySpace";
 import { CapexParameters, CAPEX_PARAMETERS_V1, CapexState, CapitalProjectType, CAPITAL_PROJECT_TYPES } from "../../lib/v2/capex";
-import { applyCapexCapacityToFactories, computeCapacityEffectForCompany } from "../../lib/v2/capex/capacityEffect";
+import { computeCapacityEffectForCompany } from "../../lib/v2/capex/capacityEffect";
+import { computeEffectiveFactories } from "../../lib/v2/capex/factoryConstruction";
+import type { FactoryLifecycleStateTable } from "../../lib/v2/capex/factoryLifecycle";
 import { buildCompanyFactorySpaceState, computeCandidateProjectSpaceUnits } from "../../lib/v2/capex/factorySpace";
 import { CompanyFinancialQuarterResult } from "../../lib/v2/finance/types";
 import { FINANCE_PARAMETERS_V1 } from "../../lib/v2/finance/parameters";
@@ -109,19 +111,29 @@ export const PROJECT_EFFECT_DISCLOSURES: Readonly<Record<CapitalProjectType, Pro
       "取得原価の固定資産振替と、機械コンポーネントの減価償却",
       "稼働開始後の四半期固定保守費",
       "工場スペースの占有",
+      // 【UI-CLARITY-1 A-3】ここから下は実際にエンジンへ接続されている効果である。
+      // 以前この2つを「未接続」と書いていたが誤りだった。接続箇所:
+      //   capex/qualityControlEquipmentEffect.ts computeQualityEquipmentRiskMultiplier
+      //     → companyLab/qualityControlEquipmentState.ts
+      //     → companyLab/runner.ts:1567 が工場別の乗数を組み立て、1615 で品質計算へ渡す
+      //     → quality/batchAdjustment.ts が operationalRisk を乗算的に下げる
+      //   companyLab/qualityEquipmentMarketBonus.ts（companyLab/runner.ts:176 が呼ぶ）
+      "工場の操業リスクを乗算的に下げる（結果として格落ち率・再加工率・廃棄率と、重大品質事故の確率が下がる）",
+      "三層顧客価格モデルのとき、設備の保有そのものが販売時の品質評価へ加点される（上限 +4 point）",
     ],
     notImplementedEffects: [
-      "格落ち率の低下",
-      "再加工率の低下",
-      "廃棄率の低下",
-      "重大品質事故率の低下",
-      "品質スコア・顧客信頼の向上",
-      "品質検査関連指標の改善",
+      // 【設計上あえてやっていないこと】docs/v2/quality_control_equipment_design_qi_d1.md の方針どおり、
+      // 乗数は outcome 算出に使う effectiveOperationalRisk にだけ掛かり、Quality Score へ直接は加点しない。
+      "Quality Score への直接の加点（意図的に行っていません。効果は格落ち・再加工・廃棄・重大事故の減少を通じて間接的に現れます）",
+      "品質検査関連指標そのものの改善（検査合格率・検査工数などの指標はエンジンに存在しません）",
+      "規制・認証イベントへの対応（そうしたイベント自体がエンジンに存在しません）",
     ],
     notImplementedNote:
-      NOT_CONNECTED_NOTE +
-      "品質エンジンの入力は、設備の有無ではなく操業リスク（稼働ストレス・残業・臨時工比率・商品構成の複雑さ・原料滞留・立ち上がり）だけで決まります。" +
-      "したがって現時点でこの投資は、減価償却費と保守費というコストだけが発生し、操業上の便益はありません。",
+      "【効果の出かたに注意】上の2つの効果は実際に働きますが、どちらも間接的です。" +
+      "操業リスクの低減は確率を下げるだけで、結果が品質スコアへ出るまでに時間がかかります。" +
+      "市場評価への加点は、販売市場モデルが「三層顧客価格モデル」のときだけ適用されます" +
+      "（従来市場モデルのRunでは働きません）。" +
+      "投資した四半期にすぐ数字が動く種類の投資ではありません。",
   },
   environmentalEquipment: {
     implementedEffects: [
@@ -137,9 +149,51 @@ export const PROJECT_EFFECT_DISCLOSURES: Readonly<Record<CapitalProjectType, Pro
       "生産計画に対する排水処理の使用率",
     ],
     notImplementedNote:
+      "【この投資に便益はありません】" +
       NOT_CONNECTED_NOTE +
       "環境・排水に関するロジックは、現時点のエンジンにひとつも実装されていません（能力・事故・行政処分・監査のいずれも存在しません）。" +
-      "したがって現時点でこの投資は、減価償却費と保守費というコストだけが発生し、操業上の便益はありません。",
+      "コードを全て追って確認した結果、この設備を参照しているのは" +
+      "「投資額の支払い」「減価償却」「保守費」「工場スペースの消費」だけです。" +
+      "したがってこの投資を行うと、現金と工場スペースを失うだけで、得るものがありません。" +
+      "したがって、この設備への投資に見込める効果はありません。",
+  },
+  // 【Test15新設】既存工場の能力増強ではなく、完成・稼働開始後（操業準備期間経過後）に
+  // 会社のFactory[]へ新しいFactoryそのものを1つ追加する（capex/factoryConstruction.ts参照）。
+  // 稼働開始後は50%→75%→100%の3段階でランプアップする点が、他の案件種別（即座にフル効果）と異なる。
+  newFactoryConstruction: {
+    implementedEffects: [
+      "完成・稼働開始後、自社の工場一覧へ新しい工場（標準工場）を1つ追加",
+      "稼働開始四半期からの3段階ランプアップ（1四半期目50%・2四半期目75%・3四半期目以降100%の実効能力）",
+      "取得原価の固定資産振替と、建物・機械コンポーネント別の減価償却",
+      "稼働開始後の四半期固定保守費",
+      "稼働中工場数としての四半期固定費への算入（稼働開始後のみ）",
+    ],
+    notImplementedEffects: [
+      "新設工場ぶんのWorker（常用・臨時）の自動配置・自動採用（従来どおりWorker意思決定で別途配置が必要）",
+      "新設工場ぶんの営業人員・販売能力・市場需要の自動増加（従来どおり営業人員の意思決定で別途対応が必要）",
+      "既存工場のスペース枠との連動（新設工場は既存工場のスペース枠を消費しない別枠として扱われます）",
+    ],
+    notImplementedNote:
+      "新設工場の能力は、稼働開始後もWorker・営業人員・市場需要と自動的には連動しません。新設工場を実際に稼働させるには、" +
+      "Worker意思決定でその工場へ人員を配置する必要があります（本タスク時点では、意思決定画面のWorker・生産計画の行は" +
+      "既存fixtureの工場だけを対象に生成されるため、新設工場への配置導線は今後の拡張課題です）。",
+  },
+  // 【Test15新設】特定Factory1件を対象に、そのFactoryのPD労働集約度係数だけを引き下げる
+  // （PD生産能力そのものは増やさない。HOSO/VAPには一切影響しない）。
+  pdMechanization: {
+    implementedEffects: [
+      "対象工場1件だけのPD労働集約度係数を、稼働開始後の習熟進捗×前四半期PD稼働率に応じて段階的に引き下げ",
+      "取得原価の固定資産振替と、建物・機械コンポーネント別の減価償却",
+      "稼働開始後の四半期固定保守費",
+    ],
+    notImplementedEffects: [
+      "対象工場のPD生産能力そのものの増加（このプロジェクトは能力を増やしません）",
+      "HOSO・VAPの労働集約度係数（対象工場も含め一切変化しません）",
+      "他社・他工場のPD労働集約度係数",
+    ],
+    notImplementedNote:
+      "この投資の効果は、対象工場の前四半期PD稼働率が低いほど小さくなります（稼働率が低い工場では、機械化しても実際の削減効果はほとんど発現しません）。" +
+      "稼働開始直後は習熟期間中のため、フル効果ではありません。",
   },
 };
 
@@ -209,8 +263,8 @@ export interface WorkforcePlanRow {
  */
 export const PAYBACK_DOUBLE_COUNTING_NOTE =
   "追加Workerの人件費は、限界利益と二重に控除されていません。" +
-  "エンジンの限界利益（ContributionMarginReport）に含まれる労務費は「変動労務費＝臨時ワーカー費＋残業費」だけであり、" +
-  "常用Worker（正社員）の給与は固定製造費（fixedManufacturingCost）として限界利益の外側に置かれているためです。" +
+  "限界利益に含まれる労務費は「変動労務費＝臨時ワーカー費＋残業費」だけであり、" +
+  "常用Worker（正社員）の給与は固定製造費として限界利益の外側に置かれているためです。" +
   "そのため、増産のために常用Workerを増やす場合の人件費は、増分キャッシュフローから別途差し引く必要があります。";
 
 /** 投資回収の算定結果。算定できない場合は理由を返し、数値を作らない。 */
@@ -218,6 +272,11 @@ export interface PaybackEstimate {
   readonly isComputable: boolean;
   /** 算定できない理由（isComputable=falseのときのみ）。 */
   readonly notComputableReason?: string;
+  /**
+   * 【UI-CLARITY-2 D2】算定できない理由が「前四半期の実績がまだ無い」だけである場合に true。
+   * この場合は実装上の制限ではなく、Turn 2 以降なら表示できる。画面はそう案内する。
+   */
+  readonly requiresPriorQuarterResult?: boolean;
   /** 投資完成後に追加で処理できる見込み量（完成品HOSO換算トン/四半期）。 */
   readonly incrementalProcessableTonsPerQuarter: number;
   /** 直近確定四半期の実績に基づく限界利益（USD/販売トン）。 */
@@ -267,6 +326,22 @@ export interface InvestmentCardViewModel {
   readonly currentCapacityTons?: number;
   /** 追加能力（対象プール、名目トン）。 */
   readonly capacityIncreaseTons: number;
+  /**
+   * 【UI-CLARITY-1 A-4】この案件が増やす能力に対応する商品の、
+   * 前四半期の「生産1トンあたり限界利益」（USD/t/四半期）。
+   * 対応する商品が無い案件・記録が無いときは undefined。
+   */
+  readonly targetProductMarginUsdPerProducedTon?: number;
+  /**
+   * 【UI-CLARITY-2 D2】限界利益・回収年数が空欄なのは前四半期の実績がまだ無いためか。
+   * true のとき、画面は「－」ではなく「Turn 2 以降に表示されます」と案内する。
+   */
+  readonly metricsRequirePriorQuarterResult?: boolean;
+  /**
+   * 【UI-CLARITY-1 A-4】能力1tあたり投資額が、何年ぶんの限界利益にあたるか。
+   * フル稼働を前提にした目安であり、他の制約で稼働しなければこれより悪くなる。
+   */
+  readonly unitCostYearsOfMargin?: number;
   /** 投資完成後の能力（現在＋追加）。 */
   readonly capacityAfterTons?: number;
   // --- 工場スペース ---
@@ -321,6 +396,17 @@ export const PLANNING_WARNING_LABELS: Readonly<Record<PlanningWarningKind, strin
   engineNotConnected: "エンジン未接続の効果",
 };
 
+/**
+ * 【UI-CLARITY-2 D4】その警告を、どの画面で読むべきか。
+ *
+ * 実機プレイテストで「PRODUCTIONの警告が1件と出るのに、中身は排水設備への
+ * 投資の話で、生産の入力では直せない」という指摘を受けた。警告の出し先を
+ * 行き先ごとに分け、PRODUCTION には生産の入力で直せるものだけを出す。
+ *   production  生産計画の入力（希望量・優先度・人員配置）で解消できる
+ *   investment  投資の選択に関わる話であり、生産の入力では直せない
+ */
+export type PlanningWarningAudience = "production" | "investment";
+
 export interface PlanningWarning {
   readonly kind: PlanningWarningKind;
   readonly label: string;
@@ -329,6 +415,16 @@ export interface PlanningWarning {
   /** 数値で示せる不足量（単位は kind により異なる。示せない場合はundefined）。 */
   readonly shortfallAmount?: number;
   readonly shortfallUnitLabel?: string;
+  /** 読むべき画面。省略時は従来どおり生産計画側として扱う。 */
+  readonly audience?: PlanningWarningAudience;
+}
+
+/** 【UI-CLARITY-2 D4】画面ごとに警告を絞る。audience 未設定は生産計画側とみなす。 */
+export function planningWarningsFor(
+  warnings: readonly PlanningWarning[],
+  audience: PlanningWarningAudience
+): readonly PlanningWarning[] {
+  return warnings.filter((w) => (w.audience ?? "production") === audience);
 }
 
 // ---------------------------------------------------------------------
@@ -352,6 +448,13 @@ export interface CompanyInvestmentPlanningViewModel {
 }
 
 export interface BuildCompanyInvestmentPlanningInput {
+  /**
+   * 【ENG-FAC-1 read-path consistency】Factory lifecycle決定ログ（capex/factoryLifecycle.ts）。
+   * CompanyOwnState.factoryLifecycleState をそのまま渡すこと。省略時はlifecycleを一切
+   * 適用しない＝この機能の導入前と完全に同一の表示（既存呼び出し元との後方互換）。
+   * ここで status の独自判定は行わない（判定は computeEffectiveFactories の1箇所のみ）。
+   */
+  readonly factoryLifecycleState?: FactoryLifecycleStateTable;
   readonly companyId: CompanyId;
   /** ラボ作成時の静的な工場（capex加算前）。 */
   readonly baseFactories: readonly Factory[];
@@ -367,6 +470,12 @@ export interface BuildCompanyInvestmentPlanningInput {
   readonly finishedGoodsLots: readonly FinishedGoodsLot[];
   /** 直近確定四半期の財務結果（投資回収の限界利益に使う）。無ければ回収年数は算定対象外。 */
   readonly lastQuarterFinancialResult?: CompanyFinancialQuarterResult | null;
+  /**
+   * 【UI-CLARITY-1 A-4】前四半期の商品別生産量（HOSO換算トン）。
+   * 商品別の「生産1トンあたり限界利益」の分母に使う。
+   * 渡されない場合はその表示を出さない（推測で埋めない）。
+   */
+  readonly lastQuarterActualProductionByProduct?: Readonly<Partial<Record<Product, number>>>;
   readonly capexParams?: CapexParameters;
 }
 
@@ -446,7 +555,11 @@ export function buildCompanyInvestmentPlanningViewModel(
 ): CompanyInvestmentPlanningViewModel {
   const capexParams = input.capexParams ?? CAPEX_PARAMETERS_V1;
   const companyBase = input.baseFactories.filter((f) => f.companyId === input.companyId);
-  const currentFactories = applyCapexCapacityToFactories(companyBase, input.capexState, input.period);
+  // 【Test15・develop/v2統合（Required fix 2）】唯一の計算箇所computeEffectiveFactories
+  // を使う（applyCapexCapacityToFactoriesだけだと、稼働開始済みの新設Factoryが
+  // currentFactoriesへ現れず、投資計画・工場スペース・Worker必要人数の各表示から
+  // 新設工場が漏れてしまう）。
+  const currentFactories = computeEffectiveFactories(companyBase, input.capexState, input.period, input.factoryLifecycleState);
 
   // --- 現在の処理見込み（生産エンジンの出力そのもの） ---
   const forecast = buildCompanyProcessingForecast({
@@ -454,6 +567,7 @@ export function buildCompanyInvestmentPlanningViewModel(
     baseFactories: companyBase,
     capexState: input.capexState,
     period: input.period,
+    factoryLifecycleState: input.factoryLifecycleState,
     productionPlans: input.productionPlans,
     workerAssignments: input.workerAssignments,
     rawMaterialLots: input.rawMaterialLots,
@@ -494,8 +608,19 @@ export function buildCompanyInvestmentPlanningViewModel(
   const workforceRows: WorkforcePlanRow[] = input.workerAssignments
     .filter((w) => w.companyId === input.companyId)
     .map((assignment) => {
-      const headcountBefore =
-        input.workforceState?.factories.find((f) => f.factoryId === assignment.factoryId)?.regularHeadcount ?? assignment.regularHeadcount;
+      // 【staging再現バグの根本原因】headcountBeforeを「workforceStateに無ければ
+      // assignment.regularHeadcount（＝今まさに編集中の現在値）」にfallbackしていたため、
+      // workforceStateにまだ記録が無い工場（稼働開始したばかりで、一度もWorker決定が
+      // 確定していない新設Factory）では headcountBefore が常に headcountAfter と同じ値になり、
+      // headcountChange（＝この「増員／減員」inputの表示値）が入力のたびに必ず0へ計算し直され、
+      // 何人入力しても増減欄が0のまま動かないように見えていた（他のUI層・draft側は正しく
+      // 動いていた＝入力binding自体は壊れていない。表示計算だけが誤っていた）。
+      // workforceStateが渡されているのに対象Factoryの記録が無い場合は「まだ誰もアサインした
+      // ことが無い＝0人からのスタート」が正しい前提であり、assignment.regularHeadcountへ
+      // fallbackしてはいけない。workforceState自体が渡されていない呼び出し（無い場合の
+      // 既存動作を変えない）だけ、従来どおりassignment.regularHeadcountへfallbackする。
+      const persistedHeadcount = input.workforceState?.factories.find((f) => f.factoryId === assignment.factoryId)?.regularHeadcount;
+      const headcountBefore = persistedHeadcount !== undefined ? persistedHeadcount : input.workforceState ? 0 : assignment.regularHeadcount;
       const headcountAfter = assignment.regularHeadcount;
       const attendanceRate = unwrapUnit(assignment.attendanceRate);
       const overtimeRate = unwrapUnit(assignment.overtimeRate);
@@ -530,7 +655,8 @@ export function buildCompanyInvestmentPlanningViewModel(
           skillByProduct[product] ?? 0,
           overtimeRate,
           factory ? poolNominalTons(factory, product as SpaceConsumingPoolKey) : 0,
-          PRODUCTION_PARAMETERS_V1
+          PRODUCTION_PARAMETERS_V1,
+          product
         );
       }
 
@@ -633,6 +759,8 @@ export function buildCompanyInvestmentPlanningViewModel(
       const afterForecast = buildCompanyProcessingForecast({
         companyId: input.companyId,
         // すでに設備投資を反映済みのFactoryを渡すため、capexStateは空にする（二重加算の防止）。
+        // 【ENG-FAC-1】hypotheticalFactoriesはcurrentFactories由来＝lifecycle適用済みのため、
+        // factoryLifecycleStateもここでは渡さない（二重適用の防止。売却済み工場は既に不在）。
         baseFactories: hypotheticalFactories,
         capexState: { companies: [] },
         period: input.period,
@@ -651,6 +779,44 @@ export function buildCompanyInvestmentPlanningViewModel(
     } else if (targetPoolKey === "coldStorage") {
       noEffectReason =
         "冷凍・冷蔵保管能力は在庫を置ける量（ストック）であり、四半期あたりの処理量（フロー）の上限ではありません。したがって処理見込みは増えません。";
+    } else if (template.newFactoryEffect !== undefined) {
+      /**
+       * 【INT-1 §6】新工場建設カードの「生産能力を増加させません」誤表示の修正。
+       *
+       * 【原因】新工場建設は targetProduct 方式の単一プール加算ではないため、
+       * capex/parameters.ts で futureCapacityEffect を
+       * （targetProduct省略・capacityIncreaseTonsPerQuarter=0）にしている。
+       * その結果ここの else 分岐へ落ち、能力を増やさない案件（品質検査機器・
+       * 環境対応設備・PD省人化）と同じ文言が出ていた。実際には工場を1つ新設する
+       * 案件であり、研修でプレイヤーが工場建設そのものを避ける判断へ誘導してしまう。
+       *
+       * 【修正方針】UI側で能力値を独自に決め打ちしない。Engineが稼働開始時に
+       * 実際に使う newFactoryEffect（capex/factoryConstruction.ts が参照する
+       * fullCapacities と rampMultipliers）をそのまま読んで文言にする。
+       * incrementalProcessableTonsPerQuarter は 0 のまま据え置く
+       * （新工場はまだ存在せず、当期の処理見込みは増えない。ここで架空の
+       *  処理見込みを作ると「今期から増える」という別の誤解になる）。
+       */
+      const effect = template.newFactoryEffect;
+      const rampLabel = effect.rampMultipliers
+        .map((m, i) => `稼働${i}四半期目 ${Math.round(m * 100)}%`)
+        .join(" → ");
+      const poolLabel = (key: keyof typeof effect.fullCapacities): string => TARGET_PRODUCT_LABELS[key] ?? key;
+      const flowPools: readonly (keyof typeof effect.fullCapacities)[] = [
+        "commonProcessing",
+        "hoso",
+        "pd",
+        "vap",
+        "freezingPackaging",
+      ];
+      const flowText = flowPools
+        .map((key) => `${poolLabel(key)} ${Math.round(effect.fullCapacities[key]).toLocaleString()}t/四半期`)
+        .join("、");
+      noEffectReason =
+        `この投資は工場を1つ新設します。完成・操業準備の完了後に稼働を開始し、` +
+        `フルランプ時には ${flowText}、${poolLabel("coldStorage")} ${Math.round(effect.fullCapacities.coldStorage).toLocaleString()}t（同時保管）が加わります。` +
+        `稼働開始直後は能力が段階的に立ち上がります（${rampLabel}。以降はフルランプ）。` +
+        `当期の処理見込みは増えません（稼働開始は完成後です）。`;
     } else {
       noEffectReason = "この投資は生産能力を増加させません。";
     }
@@ -704,10 +870,30 @@ export function buildCompanyInvestmentPlanningViewModel(
       noEffectReason,
     });
 
+    // 【UI-CLARITY-1 A-4】単価だけでは割高・割安を取り違えるため、稼ぎ側も並べる。
+    const targetProduct = capexTargetProductOf(projectType);
+    const targetProductMarginUsdPerProducedTon =
+      targetProduct === undefined
+        ? undefined
+        : productContributionMarginUsdPerProducedTon(
+            input.lastQuarterFinancialResult,
+            input.lastQuarterActualProductionByProduct,
+            targetProduct
+          );
+    const unitCostYearsOfMargin = capexYearsOfMarginToRecoverUnitCost(
+      capexUnitCostUsdPerCapacityTon(candidate.totalInvestmentUsd, capacityIncreaseTons),
+      targetProductMarginUsdPerProducedTon
+    );
+
     return {
       projectType,
       candidate,
       description: candidate.description,
+      ...(targetProductMarginUsdPerProducedTon !== undefined ? { targetProductMarginUsdPerProducedTon } : {}),
+      ...(unitCostYearsOfMargin !== undefined ? { unitCostYearsOfMargin } : {}),
+      // 【UI-CLARITY-2 D2】空欄の理由が「前四半期の実績がまだ無い」だけなら、画面で
+      // 「Turn 2 以降に表示されます」と案内する（実装の制限と区別する）。
+      ...(input.lastQuarterFinancialResult === undefined ? { metricsRequirePriorQuarterResult: true } : {}),
       targetPoolKey,
       targetPoolLabel: targetPoolKey !== undefined ? TARGET_PRODUCT_LABELS[targetPoolKey] : undefined,
       currentCapacityTons,
@@ -802,6 +988,7 @@ export function buildCompanyInvestmentPlanningViewModel(
 
   if (factorySpace.reservedByPendingSpaceUnits > 0) {
     warnings.push({
+      audience: "investment",
       kind: "investmentNotAvailableYet",
       label: PLANNING_WARNING_LABELS.investmentNotAvailableYet,
       sentence:
@@ -812,10 +999,17 @@ export function buildCompanyInvestmentPlanningViewModel(
   }
 
   warnings.push({
+    // 【UI-CLARITY-2 D4】投資案件そのものの話であり、生産計画の入力では直せない。
+    audience: "investment",
     kind: "engineNotConnected",
     label: PLANNING_WARNING_LABELS.engineNotConnected,
     sentence:
-      "品質管理設備・排水環境設備は、現時点では資産と費用としてのみ実装されており、品質・事故・行政処分への効果はエンジンへ未接続です。冷凍・冷蔵保管能力も、超過時の強制的な制約は未接続です。各投資カードの「未実装の効果」欄を必ず確認してください。",
+      // 【UI-CLARITY-1 A-2/A-3】以前はここで品質管理設備も「未接続」と書いていたが誤りだった。
+      // 品質管理設備は操業リスク低減と市場評価加点の2経路で実際に働く（カード内の説明を参照）。
+      "排水環境設備は、現時点では資産と費用としてのみ実装されており、環境・事故・行政処分への効果はエンジンへ未接続です（投資しても得るものがありません）。" +
+      "品質管理設備は効果が働きますが、どちらの経路も間接的で、効果が出るまでに時間がかかります。" +
+      "冷凍・冷蔵保管能力は、超過時の強制的な制約が未接続です。" +
+      "各投資カードの「実装済みの効果」「未実装の効果」欄を必ず確認してください。",
   });
 
   return {
@@ -902,8 +1096,9 @@ export function buildPaybackEstimate(input: {
     return {
       ...base,
       isComputable: false,
+      requiresPriorQuarterResult: true,
       notComputableReason:
-        "直近の確定四半期の販売実績がまだないため、1トンあたりの限界利益を実績から求められません。現在の実装では算定対象外です（推測値は使いません）。",
+        "直近の確定四半期の販売実績がまだないため、1トンあたりの限界利益を実績から求められません。Turn 2 以降（1四半期ぶんの実績が出てから）に表示されます（推測値は使いません）。",
     };
   }
 
@@ -932,4 +1127,87 @@ export function buildPaybackEstimate(input: {
     incrementalCashFlowUsdPerQuarter,
     paybackYears: Number.isFinite(paybackYears) && paybackYears > 0 ? paybackYears : undefined,
   };
+}
+
+/**
+ * 【UI-CLARITY-1 A-4】投資案件の「能力1トン（四半期）あたりの投資額」。
+ *
+ * 【なぜ要るか】画面は投資額と追加能力を別々に出していたため、案件どうしの
+ * 割高・割安が比べられなかった。実データでは1 t/四半期あたり
+ * HOSO $2,000 / PD $11,429 / VAP $24,000 と12倍の開きがある。
+ * この単価が並べば、投資判断を数字で議論できる。
+ *
+ * 【新しい計算を作らない】投資額も追加能力も、既に画面が表示している値
+ * （CapexCandidateViewModel.totalInvestmentUsd と
+ *   InvestmentCardViewModel.capacityIncreaseTons）をそのまま割るだけである。
+ * ゲーム計算には一切使わない（表示専用）。
+ *
+ * 能力が増えない案件（品質管理設備・排水環境設備・PD省人化・新工場建設）は
+ * 割り算が意味を持たないため undefined を返す。推測値で埋めない。
+ */
+export function capexUnitCostUsdPerCapacityTon(
+  totalInvestmentUsd: number,
+  capacityIncreaseTons: number
+): number | undefined {
+  if (!Number.isFinite(totalInvestmentUsd) || !Number.isFinite(capacityIncreaseTons)) return undefined;
+  if (capacityIncreaseTons <= 0) return undefined;
+  return totalInvestmentUsd / capacityIncreaseTons;
+}
+
+/** 案件種別が増やす能力に対応する商品。対応が無い案件は undefined。 */
+export function capexTargetProductOf(projectType: CapitalProjectType): Product | undefined {
+  if (projectType === "hosoLineExpansion") return "hoso";
+  if (projectType === "pdLineExpansion") return "pd";
+  if (projectType === "vapLineExpansion") return "vap";
+  return undefined;
+}
+
+/**
+ * 【UI-CLARITY-1 A-4】商品別の「生産1トンあたり限界利益」（前四半期の実績）。
+ *
+ * 【なぜ単価だけでは足りないか】能力1tあたりの投資額だけを並べると、VAPがHOSOの
+ * 12倍割高に見える。しかし32Turnの実測では、商品別の限界利益率が
+ * HOSO 22.2% / PD 31.1% / VAP 53.5% と大きく違い、回収年数相当では
+ * HOSO 0.4年 / PD 1.4年 / VAP 1.0年 で、VAPはPDより良い
+ * （docs/int1/logs/vap-investment-economics.log）。
+ * 単価だけを見せると判断を誤らせるため、稼ぎ側も並べる。
+ *
+ * 【分母の基準をごまかさない】限界利益は販売から生じ、ここで割る数量は
+ * 前四半期の「生産量」である（商品別の販売トン数は財務結果に無い）。
+ * 在庫が大きく動いた四半期では両者がずれる。画面には必ず基準を明記する。
+ *
+ * 【新しい会計を作らない】限界利益は管理会計の正本
+ * （CompanyFinancialQuarterResult.contributionMargin.byProduct）をそのまま使う。
+ * 記録が無い・生産量が0のときは undefined を返し、推測値で埋めない。
+ */
+export function productContributionMarginUsdPerProducedTon(
+  lastQuarterFinancialResult: CompanyFinancialQuarterResult | null | undefined,
+  lastQuarterActualProductionByProduct: Readonly<Partial<Record<Product, number>>> | undefined,
+  product: Product
+): number | undefined {
+  if (!lastQuarterFinancialResult) return undefined;
+  const row = lastQuarterFinancialResult.contributionMargin.byProduct.find((r) => String(r.key).toLowerCase() === product);
+  if (!row) return undefined;
+  const margin = row.contributionMargin as unknown as number;
+  const producedTons = lastQuarterActualProductionByProduct?.[product];
+  if (!Number.isFinite(margin)) return undefined;
+  if (producedTons === undefined || !Number.isFinite(producedTons) || producedTons <= 0) return undefined;
+  return margin / producedTons;
+}
+
+/**
+ * 【UI-CLARITY-1 A-4】能力1tを買う費用が、何年ぶんの限界利益にあたるか。
+ *
+ * フル稼働を前提にした上限の良さであり、実際には他の制約（原料・人員）で
+ * 稼働しないぶん、これより悪くなる。画面には必ずその但し書きを添える。
+ */
+export function capexYearsOfMarginToRecoverUnitCost(
+  unitCostUsdPerCapacityTon: number | undefined,
+  marginUsdPerProducedTonPerQuarter: number | undefined
+): number | undefined {
+  if (unitCostUsdPerCapacityTon === undefined || marginUsdPerProducedTonPerQuarter === undefined) return undefined;
+  const perYear = marginUsdPerProducedTonPerQuarter * 4;
+  if (!Number.isFinite(perYear) || perYear <= 0) return undefined;
+  const years = unitCostUsdPerCapacityTon / perYear;
+  return Number.isFinite(years) && years > 0 ? years : undefined;
 }

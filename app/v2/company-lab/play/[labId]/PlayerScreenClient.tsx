@@ -23,10 +23,11 @@
 import { useEffect, useState, useTransition } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import DecisionEditor from "../../components/DecisionEditor";
+import DecisionStudio from "../../components/decisionStudio/DecisionStudio";
 import OpeningCompanyStatePanel from "../../components/OpeningCompanyStatePanel";
 import AiMarketInfoPanel from "../../components/AiMarketInfoPanel";
 import CollapsibleSection from "../../components/CollapsibleSection";
+import { DepreciableAssetsPanel, ObservedMarketDemandPanel, OpeningBalanceSheetPanel, OpeningMarketInfoPanel, ScenarioNewsPanel } from "../../components/OpeningInfoPanels";
 import MarketPanel from "../../components/MarketPanel";
 import ResultsPanel from "../../components/ResultsPanel";
 import FinancialResultsSection from "../../components/financial/FinancialResultsSection";
@@ -35,12 +36,39 @@ import { CompanyDecisionDraft, summarizeSalesForceAllocation, summarizeSalesForc
 import { PlayerScreenViewModel } from "../_lib/viewModel";
 import { StandardAiManagementReport } from "../../../../lib/v2/companyLab/aiExplanation/reportSchema";
 import { fetchAiExplanationAction, processQuarterAction, saveDraftAction, submitDraftAction, withdrawDraftAction } from "./actions";
+import { DEFAULT_SALES_MODEL_ID, SALES_MODEL_DISPLAY_LABELS } from "../_lib/salesModelDisplay";
 
 /** fetchAiExplanationActionの読み込み状態（このコンポーネントのローカル表示状態専用。サーバー側の正とは無関係）。 */
 type AiExplanationLoadState =
   | { readonly kind: "loading" }
   | { readonly kind: "success"; readonly report: StandardAiManagementReport }
-  | { readonly kind: "failure" };
+  /**
+   * 【2026-08-08】失敗理由（errorCategory）を保持する。従来は捨てていたため、
+   * 利用者が「通信・timeoutの問題」なのか「応答形式の問題」なのかを区別できなかった。
+   * 内部スタック・APIキー・プロンプト本文は一切保持・表示しない。
+   */
+  | { readonly kind: "failure"; readonly errorCategory?: string };
+
+/**
+ * 【2026-08-08】errorCategoryを利用者向けの短い日本語へ変換する。
+ * 目的は「timeout/network か、応答形式(schema)か、その他か」を区別できること。
+ * 未知のカテゴリはそのまま表示せず「その他」に丸める（内部情報を出さないため）。
+ */
+const AI_EXPLANATION_ERROR_LABELS: Readonly<Record<string, string>> = {
+  network_error: "通信エラーまたはタイムアウト",
+  http_error: "APIエラー",
+  schema_mismatch: "応答形式の不一致",
+  invalid_json: "応答形式の不一致",
+  empty_response: "応答が空",
+  missing_api_key: "APIキー未設定",
+  unauthorized: "認証エラー",
+  internal_error: "サーバー内部エラー",
+};
+
+function aiExplanationErrorLabel(category: string | undefined): string {
+  if (!category) return "不明";
+  return AI_EXPLANATION_ERROR_LABELS[category] ?? "その他";
+}
 
 interface PlayerScreenClientProps {
   readonly viewModel: PlayerScreenViewModel;
@@ -130,15 +158,19 @@ function PlayerScreenClientInner({ viewModel }: PlayerScreenClientProps) {
           // サーバー側からの応答が一定時間内（60秒）に届かなかった（何らかの理由で
           // 本当にハングしている）。意思決定画面自体は既に正常に表示され続けているため、
           // この説明文ブロックだけをfailure扱いにする。
-          setAiExplanationState({ kind: "failure" });
+          setAiExplanationState({ kind: "failure", errorCategory: "network_error" });
           return;
         }
         const { result } = outcome;
-        setAiExplanationState(result.ok && result.report ? { kind: "success", report: result.report } : { kind: "failure" });
+        setAiExplanationState(
+          result.ok && result.report
+            ? { kind: "success", report: result.report }
+            : { kind: "failure", errorCategory: result.errorCategory }
+        );
       })
       .catch(() => {
         if (cancelled) return;
-        setAiExplanationState({ kind: "failure" });
+        setAiExplanationState({ kind: "failure", errorCategory: "internal_error" });
       });
 
     return () => {
@@ -233,6 +265,9 @@ function PlayerScreenClientInner({ viewModel }: PlayerScreenClientProps) {
               プレイヤー会社: {viewModel.playerCompanyId}（{viewModel.playerDisplayName}） / turn {viewModel.currentTurn} / {viewModel.totalTurns} /
               revision {viewModel.revision}
             </div>
+            <div className="text-xs text-gray-500 mt-0.5" data-testid="lab-sales-model-label">
+              販売モデル: {SALES_MODEL_DISPLAY_LABELS[viewModel.salesModelId ?? DEFAULT_SALES_MODEL_ID]}
+            </div>
           </div>
           <div className="text-xs">
             {isCompleted && <span className="bg-gray-600 text-gray-100 rounded-full px-3 py-1">完了</span>}
@@ -241,10 +276,24 @@ function PlayerScreenClientInner({ viewModel }: PlayerScreenClientProps) {
           </div>
         </div>
 
+        {/* 【Test15】期初情報。情報量が多いため3パネルとも既定で閉じ、意思決定フォームを
+            画面下へ押し下げないようにする（プレイヤーからの「できるだけ折りたたんでほしい」
+            という要望に合わせ、既存の期初セクションも既定で閉じる方針へ揃えた）。 */}
+        {!isCompleted && (
+          <>
+            <OpeningBalanceSheetPanel bs={viewModel.openingInfo.balanceSheet} turn={viewModel.openingInfo.turn} />
+            <DepreciableAssetsPanel assets={viewModel.openingInfo.depreciableAssets} />
+            <OpeningMarketInfoPanel info={viewModel.openingInfo.marketInfo} referencePrice={viewModel.openingInfo.domesticReferencePrice} />
+            <ObservedMarketDemandPanel observed={viewModel.openingInfo.observedMarketDemand} />
+            <ScenarioNewsPanel news={viewModel.openingInfo.scenarioNews} turn={viewModel.openingInfo.turn} />
+          </>
+        )}
+
         {!isCompleted && (
           <CollapsibleSection
             title={`自社の状態（turn ${viewModel.currentTurn} 開始時点）`}
             tone="info"
+            defaultOpen={false}
             testId="opening-company-state-section"
           >
             <OpeningCompanyStatePanel ownState={viewModel.ownState} fixture={viewModel.fixture} turn={viewModel.currentTurn} />
@@ -277,6 +326,7 @@ function PlayerScreenClientInner({ viewModel }: PlayerScreenClientProps) {
           <CollapsibleSection
             title={`Standard AIの提案（turn ${viewModel.currentTurn}・実行前プレビュー）`}
             tone="info"
+            defaultOpen={false}
             testId="ai-proposal-diagnostics-section"
           >
             <p className="text-xs text-gray-400 mb-2">
@@ -306,19 +356,30 @@ function PlayerScreenClientInner({ viewModel }: PlayerScreenClientProps) {
               )}
 
               {aiExplanationState.kind === "failure" && (
-                <p className="text-xs text-amber-300">経営説明の生成に失敗しました（詳細な判断ログは下記でご確認いただけます）。</p>
+                <div className="space-y-1" data-testid="ai-explanation-failure">
+                  <p className="text-xs text-amber-300">経営説明の生成に失敗しました（詳細な判断ログは下記でご確認いただけます）。</p>
+                  <p className="text-[11px] text-amber-300/80" data-testid="ai-explanation-error-category">
+                    原因: {aiExplanationErrorLabel(aiExplanationState.errorCategory)}
+                    {aiExplanationState.errorCategory ? `（${aiExplanationState.errorCategory}）` : ""}
+                  </p>
+                  <p className="text-[11px] text-gray-400">
+                    Standard AIの数値提案は正常に生成されています。この失敗は説明文の生成のみに影響します。画面を再読み込みすると再試行されます。
+                  </p>
+                </div>
               )}
 
               {aiExplanationState.kind === "success" && (
-                <div className="space-y-4">
-                  {/* ① 今期の基本方針 */}
-                  <div>
+                <div className="space-y-4" data-testid="ai-explanation-success">
+                  {/* ① 今期の基本方針（PLAYER-UI-PLAYTEST-FIX-1: CEO summary相当・必ず最上部）。
+                      値はaiExplanationState.report.headlineをそのまま表示するだけ（捏造・別値への
+                      置き換えは行わない。空文字列ならそのまま空で表示される＝実際の生成結果を偽らない）。 */}
+                  <div data-testid="ai-explanation-headline">
                     <h4 className="text-xs font-semibold text-indigo-100 mb-1">① 今期の基本方針</h4>
                     <p className="text-sm text-gray-100">{aiExplanationState.report.headline}</p>
                   </div>
 
-                  {/* ② 経営サマリー */}
-                  <div>
+                  {/* ② 経営サマリー（同上、report.executiveSummaryをそのまま表示） */}
+                  <div data-testid="ai-explanation-executive-summary">
                     <h4 className="text-xs font-semibold text-indigo-100 mb-1">② 経営サマリー</h4>
                     <p className="text-xs text-gray-200 whitespace-pre-wrap">{aiExplanationState.report.executiveSummary}</p>
                   </div>
@@ -449,16 +510,25 @@ function PlayerScreenClientInner({ viewModel }: PlayerScreenClientProps) {
         {!isCompleted && draft && (
           <div className="bg-gray-800 rounded-2xl p-4 sm:p-5">
             <h2 className="text-base font-semibold mb-3">意思決定編集（turn {viewModel.currentTurn}）</h2>
-            <DecisionEditor
+            <DomesticReferencePriceBanner reference={viewModel.openingInfo.domesticReferencePrice} turn={viewModel.currentTurn} />
+            <DecisionStudio
+              costProjection={viewModel.standardAiCostProjection}
               fixture={viewModel.fixture}
               ownState={viewModel.ownState}
               draft={draft}
               onChange={setDraft}
               disabled={!isEditing || busy}
               period={viewModel.period}
+              turn={viewModel.currentTurn}
               lastQuarterCapexEvents={viewModel.lastQuarterCapexEvents}
               lastQuarterRejectedCapexProposals={viewModel.lastQuarterRejectedCapexProposals}
               lastQuarterFinancialResult={viewModel.lastQuarterResult?.financialResult ?? null}
+              lastQuarterDividendResult={viewModel.lastQuarterDividendResult}
+              lastQuarterSalesAllocations={viewModel.lastQuarterSalesAllocations}
+              publicInfo={viewModel.publicInfo}
+              openingInfo={viewModel.openingInfo}
+              labId={viewModel.labId}
+              companyName={viewModel.playerDisplayName}
             />
 
             {isEditing && (
@@ -479,7 +549,7 @@ function PlayerScreenClientInner({ viewModel }: PlayerScreenClientProps) {
                   <button
                     onClick={handleSaveDraft}
                     disabled={busy}
-                    className="bg-gray-600 hover:bg-gray-500 disabled:opacity-40 disabled:cursor-not-allowed text-white font-semibold rounded-lg px-4 py-2 text-sm"
+                    className="bg-gray-600 hover:bg-gray-500 disabled:opacity-40 disabled:cursor-not-allowed text-ink font-semibold rounded-lg px-4 py-2 text-sm"
                   >
                     {savePending ? "保存中…" : "下書きを保存"}
                   </button>
@@ -533,7 +603,7 @@ function PlayerScreenClientInner({ viewModel }: PlayerScreenClientProps) {
                   <button
                     onClick={() => setConfirmingProcess(false)}
                     disabled={busy}
-                    className="bg-gray-600 hover:bg-gray-500 disabled:opacity-40 text-white font-semibold rounded-lg px-4 py-2 text-sm"
+                    className="bg-gray-600 hover:bg-gray-500 disabled:opacity-40 text-ink font-semibold rounded-lg px-4 py-2 text-sm"
                   >
                     キャンセル
                   </button>
@@ -553,7 +623,7 @@ function PlayerScreenClientInner({ viewModel }: PlayerScreenClientProps) {
               <button
                 onClick={handleWithdrawSubmission}
                 disabled={busy}
-                className="bg-gray-600 hover:bg-gray-500 disabled:opacity-40 disabled:cursor-not-allowed text-white font-semibold rounded-lg px-4 py-2 text-sm"
+                className="bg-gray-600 hover:bg-gray-500 disabled:opacity-40 disabled:cursor-not-allowed text-ink font-semibold rounded-lg px-4 py-2 text-sm"
               >
                 {withdrawPending ? "取り消し中…" : "編集に戻す（提出を取り消す）"}
               </button>
@@ -565,7 +635,12 @@ function PlayerScreenClientInner({ viewModel }: PlayerScreenClientProps) {
         {viewModel.lastQuarterResult && (
           <div className="space-y-5">
             <h2 className="text-base font-semibold">直近の四半期結果（turn {viewModel.lastQuarterResult.turn}）</h2>
-            <CollapsibleSection title="市場情報" tone="info" testId="market-section">
+            <ExcelDownloadButtons
+              labId={viewModel.labId}
+              turn={viewModel.lastQuarterResult.turn}
+              companyId={viewModel.playerCompanyId}
+            />
+            <CollapsibleSection title="市場情報" tone="info" defaultOpen={false} testId="market-section">
               <MarketPanel
                 marketResult={viewModel.lastQuarterResult.marketResult}
                 globalReasonCodes={viewModel.lastQuarterResult.globalReasonCodes}
@@ -575,11 +650,11 @@ function PlayerScreenClientInner({ viewModel }: PlayerScreenClientProps) {
               />
             </CollapsibleSection>
             {viewModel.lastQuarterResult.playerSummary && (
-              <CollapsibleSection title="自社の四半期結果" tone="info" testId="player-results-section">
+              <CollapsibleSection title="自社の四半期結果" tone="info" defaultOpen={false} testId="player-results-section">
                 <ResultsPanel summary={viewModel.lastQuarterResult.playerSummary} displayName={viewModel.playerDisplayName} />
               </CollapsibleSection>
             )}
-            <CollapsibleSection title="財務結果" tone="info" testId="financial-results-section">
+            <CollapsibleSection title="財務結果" tone="info" defaultOpen={false} testId="financial-results-section">
             <FinancialResultsSection
               displayName={viewModel.playerDisplayName}
               companyId={viewModel.playerCompanyId}
@@ -622,6 +697,92 @@ function PlayerScreenClientInner({ viewModel }: PlayerScreenClientProps) {
           </Link>
         </div>
       </div>
+    </div>
+  );
+}
+
+/**
+ * 【Test15】国内原料の参考買付価格バナー（意思決定編集の直前＝原料調達入力の近くに出す）。
+ *
+ * 国内買付は「市場清算価格に対する価格調整」で入力するため、基準となる価格が
+ * 見えないと買付価格を決められない。ここに出す価格は市場エンジン
+ * （clearVietnamRawMarket）の清算価格そのものであり、画面用に作った値ではない。
+ */
+function DomesticReferencePriceBanner({
+  reference,
+  turn,
+}: {
+  readonly reference: PlayerScreenViewModel["openingInfo"]["domesticReferencePrice"];
+  readonly turn: number;
+}) {
+  if (!reference) return null;
+  return (
+    <div className="mb-3 rounded-lg border border-teal-700/60 bg-teal-950/30 p-3" data-testid="domestic-reference-price">
+      <div className="text-sm font-semibold text-teal-100">
+        国内原料参考価格：${reference.referencePriceUsdPerHosoEqKg.toFixed(2)}/kg
+      </div>
+      <ul className="list-disc list-inside text-[11px] text-teal-100/80 mt-1 space-y-0.5">
+        {reference.guaranteeActive ? (
+          <li>
+            <span className="font-semibold">Turn{turn}はこの価格以上を提示すれば、通常条件で必要量を購入できます。</span>
+            （国内供給量・自社の調達処理能力・買い占め防止シェア上限35%の範囲内。これらに当たる場合は上限までの購入になります）
+          </li>
+        ) : (
+          <li>
+            <span className="font-semibold">Turn2以降は固定価格の保証はありません。</span>
+            成立価格・配分は、市場の需給と競合各社の買付によって変動します。
+          </li>
+        )}
+        <li>
+          買付上限 ${reference.buyingCeilingUsdPerHosoEqKg.toFixed(2)}/kg ／ 農家留保価格 $
+          {reference.farmerReservationPriceUsdPerHosoEqKg.toFixed(2)}/kg。留保価格を下回る提示は、取引数量そのものが減ります。
+        </li>
+      </ul>
+    </div>
+  );
+}
+
+/**
+ * 【Test15】Excelダウンロードボタン（Company Lab / Test15画面限定）。
+ *
+ * 既存の管理者Export UI（/v2/company-lab/play/export/[labId]）と同じく、素の
+ * <a href download> でサーバー側のダウンロードrouteを開くだけにする。JSでBlobを
+ * 組み立てないため、iPad Safariでもタップだけで保存でき、認証（staging署名Cookie）も
+ * ブラウザ標準のCookie送出にそのまま乗る。Excelの生成・トークンの読み取りは
+ * すべてサーバー側（route.ts → companyLabAdminExportSource → Excel builder）で行われ、
+ * このコンポーネントは秘密情報に一切触れない。
+ */
+function ExcelDownloadButtons({
+  labId,
+  turn,
+  companyId,
+}: {
+  readonly labId: string;
+  readonly turn: number;
+  readonly companyId: string;
+}) {
+  const base = `/api/v2/admin/export-download/${encodeURIComponent(labId)}/${encodeURIComponent(String(turn))}`;
+  return (
+    <div className="bg-gray-800 rounded-2xl p-3 sm:p-4 space-y-2" data-testid="excel-download-buttons">
+      <div className="flex flex-col sm:flex-row gap-2">
+        <a
+          href={`${base}?mode=excel-company&companyId=${encodeURIComponent(companyId)}`}
+          download
+          className="flex-1 bg-teal-700/80 hover:bg-teal-600 rounded-lg px-4 py-3 text-sm font-semibold text-white text-center"
+        >
+          📊 自社データブック
+        </a>
+        <a
+          href={`${base}?mode=excel-industry`}
+          download
+          className="flex-1 bg-indigo-700/80 hover:bg-indigo-600 rounded-lg px-4 py-3 text-sm font-semibold text-white text-center"
+        >
+          🌐 業界比較ブック
+        </a>
+      </div>
+      <p className="text-[11px] text-gray-400">
+        Turn1〜現在Turnの履歴を含むExcelです。業界比較ブックには全5社の非公開の意思決定が含まれるため、プレイヤーへ配布しないでください。
+      </p>
     </div>
   );
 }

@@ -17,9 +17,13 @@ import { LoanType, RepaymentMethod } from "../../lib/v2/financing/types";
 import { CapitalProjectType } from "../../lib/v2/capex/types";
 import { PlanCostExpectation } from "../../lib/v2/sales/types";
 import { Score0to100 } from "../../lib/v2/core/units";
-import { WorkerSkillEntry } from "../../lib/v2/production/types";
+import { Factory, WorkerSkillEntry } from "../../lib/v2/production/types";
+import { isValidVapProductDevelopmentSpendTier, VAP_PRODUCT_DEVELOPMENT_SPEND_TIERS_USD } from "../../lib/v2/companyLab/productDevelopmentState";
 
 export const PRODUCTS: readonly Product[] = ["hoso", "pd", "vap"];
+
+/** 【Test15新設】VAP商品開発費の4段階選択肢を画面側へ再輸出する（唯一の情報源はproductDevelopmentState.ts）。 */
+export const VAP_PRODUCT_DEVELOPMENT_SPEND_TIER_OPTIONS_USD = VAP_PRODUCT_DEVELOPMENT_SPEND_TIERS_USD;
 
 function safeNonNegative(n: number): number {
   return Number.isFinite(n) && n >= 0 ? n : 0;
@@ -132,6 +136,8 @@ export interface CapexProjectProposalDraftRow {
   readonly projectType: CapitalProjectType;
   readonly requestedBudgetUsd?: number;
   readonly priority?: number;
+  /** 【Test15新設・複数工場CAPEX Targeting修正で全案件種別へ拡張】この提案の対象Factory。pdMechanizationは必須、他は省略可（省略時は主工場）。 */
+  readonly targetFactoryId?: string;
 }
 
 export interface CapexProjectReferenceDraftRow {
@@ -179,6 +185,17 @@ export interface CompanyDecisionDraft {
    * 保存された下書きにこのフィールドが無いため（読み込み側は `?? 0` として扱う）。
    */
   readonly salesForceLayoffCount?: number;
+  /**
+   * 【Test15新設】今四半期のVAP商品開発費（$0/$100,000/$250,000/$500,000の4段階のみ）。
+   * 未設定（自動方針が値を生成しなかった場合）は0として扱う。
+   */
+  readonly vapProductDevelopmentSpendUsd: number;
+  /**
+   * 【DIV-1新設】今四半期の配当希望額（自由入力・0可）。未指定・省略時は0
+   * （配当なし）として扱う。省略可能なのは、この機能導入前に保存された
+   * 下書きにこのフィールドが無いため（読み込み側は `?? 0` として扱う）。
+   */
+  readonly dividendAmountUsd?: number;
 }
 
 // ---------------------------------------------------------------------
@@ -262,6 +279,16 @@ export interface SalesForceHiringPreview {
   readonly severanceCostUsd: number;
   /** 採用予定・減員予定の両方が>0（同一四半期の同時入力、禁止事項）。 */
   readonly hasMutualExclusionConflict: boolean;
+  /**
+   * 【テストプレイ指摘②・2026-11】営業人員1人あたりの四半期給与
+   * （finance/parameters.ts の salesForceSalaryUsdPerQuarter をそのまま）。
+   * 減員を入力する前から「減員にいくらかかるか」を画面へ出すために公開する。
+   */
+  readonly quarterlySalaryUsdPerPerson: number;
+  /** 退職金の単価（1人あたり。四半期給与 × 2四半期分）。減員数に依らず常に同じ。 */
+  readonly severanceUnitCostUsd: number;
+  /** 退職金が四半期給与の何四半期分か（2）。画面の説明文に使う。 */
+  readonly severanceQuarters: number;
 }
 
 const SALES_FORCE_SEVERANCE_QUARTERS = 2;
@@ -284,6 +311,9 @@ export function summarizeSalesForceHiring(
     nextQuarterHeadcount: Math.max(0, safeCurrentHeadcount + plannedHireCount - effectiveLayoffCount),
     severanceCostUsd,
     hasMutualExclusionConflict: plannedHireCount > 0 && plannedLayoffCount > 0,
+    quarterlySalaryUsdPerPerson: FINANCE_PARAMETERS_V1.sellingGeneralAdmin.salesForceSalaryUsdPerQuarter,
+    severanceUnitCostUsd: SALES_FORCE_SEVERANCE_QUARTERS * FINANCE_PARAMETERS_V1.sellingGeneralAdmin.salesForceSalaryUsdPerQuarter,
+    severanceQuarters: SALES_FORCE_SEVERANCE_QUARTERS,
   };
 }
 
@@ -298,6 +328,45 @@ export function syncMarketSalesForceHeadcount(draft: CompanyDecisionDraft, marke
   return {
     ...draft,
     salesPlans: draft.salesPlans.map((row) => (row.market === market ? { ...row, salesForceHeadcount: headcount } : row)),
+  };
+}
+
+// ---------------------------------------------------------------------
+// 【Procurement Planning・Step 5】国内買付・輸入・養殖の各draft field を書き換える
+// 単一責務のヘルパー。DecisionEditor.tsxの旧入力欄と、Procurement Planning
+// component群（新）の両方から同じ関数を呼ぶことで、「どちらのUIから入力しても
+// 同じdraft・同じdecisionInputが生成される」ことを構造的に保証する
+// （app/v2/company-lab/__tests__/procurementDraftParity.test.ts 参照）。
+// 計算ロジックは持たない（他のドラフト変換ヘルパーと同じ方針）。
+// ---------------------------------------------------------------------
+
+/** 国内原料買付ドラフトの部分更新（他のドラフト項目には一切触れない）。 */
+export function updateDomesticPurchaseDraft(draft: CompanyDecisionDraft, patch: Partial<DomesticPurchaseDraft>): CompanyDecisionDraft {
+  return { ...draft, domesticPurchase: { ...draft.domesticPurchase, ...patch } };
+}
+
+/** 指定した原産国の輸入発注ドラフト行の部分更新（他の原産国・他のドラフト項目には触れない）。 */
+export function updateImportOrderDraft(
+  draft: CompanyDecisionDraft,
+  originCountry: CountryId,
+  patch: Partial<ImportOrderDraftRow>
+): CompanyDecisionDraft {
+  return {
+    ...draft,
+    importOrders: draft.importOrders.map((row) => (row.originCountry === originCountry ? { ...row, ...patch } : row)),
+  };
+}
+
+/**
+ * 養殖池入れドラフトの部分更新。現行仕様（fixture.aquacultureCapacity>0の会社のみ
+ * 1件だけ持つ）に合わせ、常に先頭（唯一）の行を更新する。行が存在しない会社
+ * （養殖能力0）に対しては何もしない（draftをそのまま返す）。
+ */
+export function updateAquacultureStockingDraft(draft: CompanyDecisionDraft, patch: Partial<AquacultureStockingDraft>): CompanyDecisionDraft {
+  if (draft.aquacultureStockingPlans.length === 0) return draft;
+  return {
+    ...draft,
+    aquacultureStockingPlans: [{ ...draft.aquacultureStockingPlans[0], ...patch }],
   };
 }
 
@@ -319,8 +388,18 @@ export function buildInitialDraft(
    * 省略された場合は従来どおり自動方針／fixtureの基準人数を出発点とする
    * （Phase 8D以前の呼び出し元・既存テストとの後方互換）。
    */
-  workforceState?: CompanyWorkforceState
+  workforceState?: CompanyWorkforceState,
+  /**
+   * 【Test15・develop/v2統合（Required fix 2）】当四半期時点の実効Factory[]
+   * （CompanyOwnState.effectiveFactories。稼働開始済みの新設Factoryを含む）。
+   * 渡された場合、生産計画・ワーカー配置の入力行はこの一覧を基準に生成される
+   * （fixture.factoriesという静的な初期一覧だけでは、稼働開始した新設Factoryへ
+   * 入力する手段が無かった、という統合前の欠落を解消する）。省略された場合は
+   * 従来どおりfixture.factoriesを使う（後方互換・既存テスト向け）。
+   */
+  effectiveFactories?: readonly Factory[]
 ): CompanyDecisionDraft {
+  const inputFactories = effectiveFactories ?? fixture.factories;
   const salesPlans: SalesPlanDraftRow[] = DEMAND_MARKET_IDS.flatMap((market) =>
     PRODUCTS.map((product) => {
       const found = autoDecision.salesPlans.find((p) => p.market === market && p.product === product);
@@ -370,7 +449,7 @@ export function buildInitialDraft(
         ]
       : [];
 
-  const productionPlans: ProductionPlanDraftRow[] = fixture.factories.flatMap((f) =>
+  const productionPlans: ProductionPlanDraftRow[] = inputFactories.flatMap((f) =>
     PRODUCTS.map((product) => {
       const found = autoDecision.productionPlans.find((p) => p.factoryId === f.factoryId && p.product === product);
       return {
@@ -382,21 +461,47 @@ export function buildInitialDraft(
     })
   );
 
-  const workerAssignments: WorkerAssignmentDraftRow[] = fixture.workerBaseline.map((base) => {
-    const found = autoDecision.workerAssignments.find((w) => w.factoryId === base.factoryId);
+  const workerAssignments: WorkerAssignmentDraftRow[] = inputFactories.map((f) => {
+    const base = fixture.workerBaseline.find((b) => b.factoryId === f.factoryId);
+    const found = autoDecision.workerAssignments.find((w) => w.factoryId === f.factoryId);
     // 【Phase 8D-4】出発点は「会社状態として保持されている前期末の総人数」。
     // これが無い場合にかぎり、従来どおり自動方針／fixtureの基準人数へフォールバックする。
-    const persisted = workforceState?.factories.find((f) => f.factoryId === base.factoryId)?.regularHeadcount;
-    const regularHeadcountBefore = persisted ?? (found ? found.regularHeadcount : base.regularHeadcount);
+    const persisted = workforceState?.factories.find((wf) => wf.factoryId === f.factoryId)?.regularHeadcount;
+    // 【Test15・develop/v2統合（Required fix 2・【Test15暫定値・要校正】】稼働開始
+    // したばかりの新設Factoryにはfixture.workerBaselineの対応行が存在しない
+    // （新設Factoryは作成時点のfixtureには含まれないため）。この場合、実装指示
+    // 「新設Factoryはゼロ人・ゼロ生産から始まる。総ワーカー・営業人員・需要を
+    // 自動的に積み増さない」に従い、常用人数0・臨時人数0・残業率0から出発する
+    // （persistedがあれば新設Factoryでも前期末実績を優先する。一度でも配置された
+    // 実績があれば、その実績を尊重するのは既存工場と同じ扱い）。
+    //
+    // 技能水準（skillLevel）は、当初は「未経験＝0」としていたが、この製品コード
+    // ベースにはワーカーの技能を四半期を追うごとに向上させる仕組み（訓練・OJT等）
+    // が一切存在しない（production/labor.tsのskillLevelFor参照。fixture作成時の
+    // 値のまま変化しない）。skillLevel=0だとその工場は稼働開始後も未来永劫
+    // 生産量ゼロのまま（technicallyワーカー・生産計画を入力できても実際には
+    // 何も生産できない）になってしまい、「稼働開始後は既存工場と同じカテゴリの
+    // 意思決定を入力でき、実際に生産できる」という要件を満たせない。
+    // そのため、新設Factoryの初期技能水準は「標準的な即戦力人材を採用した」
+    // という想定で、全品目一律0.7（中程度の習熟度）を暫定的に使う（校正待ち。
+    // 既存工場のfixture値0.75〜0.85よりやや低い水準）。稼働可能率は他工場と
+    // 同じ既定値0.95を暫定的に使う（校正待ち。companyLab/fixtures.ts
+    // workerBaseline()の既定値と同じ）。
+    const NEW_FACTORY_DEFAULT_SKILL_LEVEL = 0.7;
+    const defaultSkillsForNewFactory: readonly WorkerSkillEntry[] = PRODUCTS.map((product) => ({
+      product,
+      skillLevel: ratio(NEW_FACTORY_DEFAULT_SKILL_LEVEL),
+    }));
+    const regularHeadcountBefore = persisted ?? (found ? found.regularHeadcount : base ? base.regularHeadcount : 0);
     return {
-      factoryId: base.factoryId,
+      factoryId: f.factoryId,
       regularHeadcount: regularHeadcountBefore,
       regularHeadcountBefore,
       regularHeadcountChange: 0,
       temporaryHeadcount: found ? found.temporaryHeadcount : 0,
       overtimeRate: found ? unwrapUnit(found.overtimeRate) : 0,
-      skills: base.skills,
-      attendanceRate: unwrapUnit(base.attendanceRate),
+      skills: base ? base.skills : defaultSkillsForNewFactory,
+      attendanceRate: base ? unwrapUnit(base.attendanceRate) : 0.95,
     };
   });
 
@@ -414,6 +519,7 @@ export function buildInitialDraft(
       projectType: p.projectType,
       ...(p.requestedBudgetUsd !== undefined ? { requestedBudgetUsd: p.requestedBudgetUsd } : {}),
       ...(p.priority !== undefined ? { priority: p.priority } : {}),
+      ...(p.targetFactoryId !== undefined ? { targetFactoryId: p.targetFactoryId } : {}),
     })),
     cancelRequests: autoDecision.capexDecision.cancelRequests.map((c) => ({ projectId: c.projectId })),
     resumeRequests: autoDecision.capexDecision.resumeRequests.map((r) => ({ projectId: r.projectId })),
@@ -434,6 +540,10 @@ export function buildInitialDraft(
     // 「今回の採用・減員予定」は毎回新しい意思決定であるため）。
     salesForceHireCount: 0,
     salesForceLayoffCount: 0,
+    vapProductDevelopmentSpendUsd: autoDecision.vapProductDevelopmentSpendUsd ?? 0,
+    // 【DIV-1新設】新しい四半期のドラフトは常に配当希望額0から始まる
+    // （前四半期の配当決定を引き継がない。「今回の配当」は毎回新しい意思決定であるため）。
+    dividendAmountUsd: 0,
   };
 }
 
@@ -447,6 +557,172 @@ export function buildInitialDraft(
  * NaN・負値は安全側（0）へ丸め、hosoEqTons()/ratio() のスマートコンストラクタを
  * 必ず経由させることでブランド型の境界検証を通す。
  */
+/**
+ * 【INT-1 §6】提出前に下書きの数値を検証する（無効値の無言サニタイズを止める）。
+ *
+ * 【なぜ必要か（統合候補上で実測した事象）】
+ * buildDecisionInputFromDraft は安全側に倒すため safeNonNegative / safeInRange01 で
+ * 無効値を黙って置き換え、さらに desiredQuantity が 0 以下の行を黙って落とす。
+ * 実測:
+ *   salesPlans[0].desiredQuantity = null / -5000 / "abc" → **その行が消える**
+ *   workerAssignments[0].regularHeadcount = -100         → **0 になる**（全員解雇相当）
+ *   workerAssignments[0].overtimeRate = 99               → 1 にクランプ
+ *   dividendAmountUsd = -1000000 / null                  → 0
+ * つまり「提出したはずの値が消える」「無効な値が別の値として保存される」が、
+ * 利用者に何も伝えずに起きる。研修では、消えた理由が分からないまま
+ * 意思決定が欠落したTurnが確定してしまう。
+ *
+ * 【方針】サニタイズそのものは**変更しない**（既存Runの再現性を壊さないため）。
+ * 代わりに、サニタイズが値を書き換えざるを得ない入力＝無効入力を、提出前に
+ * ここで検出して拒否する。判定条件はサニタイザと同じ範囲をそのまま写しており、
+ * 正当な 0（「売らない」「借りない」等）は通る。
+ *
+ * 戻り値は人が読めるエラー文の配列（空なら妥当）。例外は投げない
+ * （呼び出し側がUIへ出す／HTTP 400 にする等を選べるようにする）。
+ */
+export function validateDecisionDraftNumbers(draft: CompanyDecisionDraft): readonly string[] {
+  const errors: string[] = [];
+  /**
+   * 【形が壊れた下書きも400で返す】この関数はクライアントから来たJSONをそのまま受ける
+   * 経路（/api/v2/play/submit）でも呼ばれる。配列やオブジェクトが欠けていると、
+   * 従来は buildDecisionInputFromDraft が TypeError を投げて 500 になっていた。
+   * ここで形も検査し、人が読めるエラーとして返す（例外は投げない）。
+   */
+  const asRecord = (value: unknown): Record<string, unknown> | undefined =>
+    typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
+  const rows = (value: unknown, label: string): readonly Record<string, unknown>[] => {
+    if (!Array.isArray(value)) {
+      errors.push(`${label}: 一覧の形が不正です（配列ではありません）。`);
+      return [];
+    }
+    const out: Record<string, unknown>[] = [];
+    value.forEach((v, i) => {
+      const r = asRecord(v);
+      if (r === undefined) errors.push(`${label} #${i}: 行の形が不正です。`);
+      else out.push(r);
+    });
+    return out;
+  };
+  const group = (value: unknown, label: string): Record<string, unknown> => {
+    const r = asRecord(value);
+    if (r === undefined) {
+      errors.push(`${label}: 入力の形が不正です。`);
+      return {};
+    }
+    return r;
+  };
+
+  // 下書きそのものがオブジェクトでない場合もここで止める（例外を投げない）。
+  if (asRecord(draft) === undefined) return ["意思決定の入力の形が不正です（オブジェクトではありません）。"];
+  const nonNegative = (value: unknown, label: string): void => {
+    if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+      errors.push(`${label}: 0以上の数値を入力してください（受け取った値: ${JSON.stringify(value)}）。`);
+    }
+  };
+  const ratio01 = (value: unknown, label: string): void => {
+    if (typeof value !== "number" || !Number.isFinite(value) || value < 0 || value > 1) {
+      errors.push(`${label}: 0〜1の数値を入力してください（受け取った値: ${JSON.stringify(value)}）。`);
+    }
+  };
+  const finite = (value: unknown, label: string): void => {
+    if (typeof value !== "number" || !Number.isFinite(value)) {
+      errors.push(`${label}: 数値を入力してください（受け取った値: ${JSON.stringify(value)}）。`);
+    }
+  };
+  /**
+   * 【省略可能な項目の検証／JSON送信時の検証漏れ対策】
+   *
+   * 以前は `value !== undefined && value !== null` で検証を飛ばしていた。
+   * しかし Independent Player（app/v2/play/workspace/page.tsx）は下書きを
+   * JSON.stringify して POST するため、入力欄の空欄（NaN）は **null** になって届く。
+   * その結果、空欄が「省略」と同じ扱いで検証を通過していた（実測。再現は
+   * scripts/int1/reproJsonNullBypass.ts）。
+   *
+   * 省略と空欄は次のように区別できる。
+   *   省略  JSON.stringify は undefined のキーを落とすため、**キー自体が存在しない**
+   *   空欄  NaN は null になるため、**キーが存在して値が null**
+   * そこで「キーが無ければ検証しない／キーがあれば値を検証する」に変える。
+   * 画面内（JSONを通らない Console内PLAYER の確定経路）では
+   * `{ leadTimeTurns: undefined }` のようにキーが存在して値が undefined になる
+   * ことがあり、これは従来どおり省略として扱う（buildInitialDraft が実際にそう作る）。
+   */
+  const optional = (
+    record: Record<string, unknown>,
+    key: string,
+    label: string,
+    check: (value: unknown, label: string) => void
+  ): void => {
+    if (!(key in record)) return; // 省略（キーが無い）
+    if (record[key] === undefined) return; // 画面内の明示的なundefinedも省略として扱う
+    check(record[key], label);
+  };
+
+  rows(draft.salesPlans, "販売計画").forEach((p, i) => {
+    const at = `販売計画 ${typeof p.market === "string" ? p.market : `#${i}`}/${typeof p.product === "string" ? p.product : "?"}`;
+    nonNegative(p.desiredQuantity, `${at} の提示数量`);
+    finite(p.priceAdjustmentUsdPerHosoEqKg, `${at} の価格調整`);
+    nonNegative(p.salesForceHeadcount, `${at} の営業人員`);
+  });
+
+  const domestic = group(draft.domesticPurchase, "国内買付");
+  nonNegative(domestic.desiredQuantity, "国内買付の希望数量");
+  finite(domestic.priceAdjustmentUsdPerHosoEqKg, "国内買付の価格調整");
+  nonNegative(domestic.procurementHeadcount, "国内買付の調達人員");
+
+  rows(draft.importOrders, "輸入発注").forEach((o, i) => {
+    const at = `輸入発注 ${typeof o.originCountry === "string" ? o.originCountry : `#${i}`}`;
+    nonNegative(o.orderedQuantity, `${at} の発注量`);
+    optional(o, "leadTimeTurns", `${at} のリードタイム`, nonNegative);
+  });
+
+  rows(draft.aquacultureStockingPlans, "養殖計画").forEach((a, i) => {
+    nonNegative(a.plannedStockingQuantity, `養殖 #${i} の投入量`);
+    ratio01(a.aquacultureIntensity, `養殖 #${i} の飼育強度`);
+    ratio01(a.bioSecurityLevel, `養殖 #${i} の防疫水準`);
+  });
+
+  rows(draft.productionPlans, "生産計画").forEach((p, i) => {
+    const at = `生産計画 ${typeof p.factoryId === "string" ? p.factoryId : `#${i}`}/${typeof p.product === "string" ? p.product : "?"}`;
+    nonNegative(p.desiredQuantity, `${at} の生産数量`);
+    finite(p.priority, `${at} の優先度`);
+  });
+
+  rows(draft.workerAssignments, "人員配置").forEach((w, i) => {
+    const at = `人員配置 ${typeof w.factoryId === "string" ? w.factoryId : `#${i}`}`;
+    /**
+     * 【INT-1 §1（監査後修正）】増減差分そのものを検査する。
+     * 画面が編集するのは regularHeadcountChange であり、regularHeadcount は
+     * engine の applyHeadcountChange（変更禁止）を通して算出される。その関数は
+     * 非有限の差分を 0 として扱うため、差分が空欄でも regularHeadcount は
+     * 「前期末人数のまま」の正当な値になり、下の nonNegative では検出できない（実測）。
+     * 減員は負の差分が正当なので範囲は課さず、数値であることだけを求める。
+     */
+    optional(w, "regularHeadcountChange", `${at} の増員／減員`, finite);
+    nonNegative(w.regularHeadcount, `${at} の常用人数`);
+    nonNegative(w.temporaryHeadcount, `${at} の臨時人数`);
+    ratio01(w.overtimeRate, `${at} の残業率`);
+    ratio01(w.attendanceRate, `${at} の出勤率`);
+  });
+
+  const financing = group(draft.financingRequest, "借入申請");
+  nonNegative(financing.desiredAmountUsd, "借入の希望額");
+  nonNegative(financing.desiredTermQuarters, "借入の希望期間");
+  nonNegative(financing.desiredPrepaymentUsd, "繰上返済額");
+
+  const capex = group(draft.capexDecision, "設備投資");
+  rows(capex.newProjectProposals, "設備投資提案").forEach((p, i) => {
+    optional(p, "requestedBudgetUsd", `設備投資提案 #${i} の申請額`, nonNegative);
+    optional(p, "priority", `設備投資提案 #${i} の優先度`, finite);
+  });
+
+  if (draft.salesForceHireCount !== undefined) nonNegative(draft.salesForceHireCount, "営業人員の採用人数");
+  if (draft.salesForceLayoffCount !== undefined) nonNegative(draft.salesForceLayoffCount, "営業人員の減員人数");
+  if (draft.vapProductDevelopmentSpendUsd !== undefined) nonNegative(draft.vapProductDevelopmentSpendUsd, "VAP商品開発費");
+  if (draft.dividendAmountUsd !== undefined) nonNegative(draft.dividendAmountUsd, "配当額");
+
+  return errors;
+}
+
 export function buildDecisionInputFromDraft(draft: CompanyDecisionDraft, fixture: CompanyFixture, period: PeriodV2): CompanyDecisionInput {
   const companyId = draft.companyId;
 
@@ -530,6 +806,7 @@ export function buildDecisionInputFromDraft(draft: CompanyDecisionDraft, fixture
       projectType: p.projectType,
       ...(p.requestedBudgetUsd !== undefined && Number.isFinite(p.requestedBudgetUsd) ? { requestedBudgetUsd: p.requestedBudgetUsd } : {}),
       ...(p.priority !== undefined && Number.isFinite(p.priority) ? { priority: p.priority } : {}),
+      ...(p.targetFactoryId !== undefined ? { targetFactoryId: p.targetFactoryId } : {}),
     })),
     cancelRequests: draft.capexDecision.cancelRequests.map((c) => ({ projectId: c.projectId })),
     resumeRequests: draft.capexDecision.resumeRequests.map((r) => ({ projectId: r.projectId })),
@@ -551,5 +828,10 @@ export function buildDecisionInputFromDraft(draft: CompanyDecisionDraft, fixture
     // 持たない方針のため。runner.ts advanceCompanyLabQuarterが唯一の検証箇所）。
     salesForceHireCount: Math.round(safeNonNegative(draft.salesForceHireCount ?? 0)),
     salesForceLayoffCount: Math.round(safeNonNegative(draft.salesForceLayoffCount ?? 0)),
+    vapProductDevelopmentSpendUsd: isValidVapProductDevelopmentSpendTier(draft.vapProductDevelopmentSpendUsd) ? draft.vapProductDevelopmentSpendUsd : 0,
+    // 【DIV-1新設】配当希望額は自由入力・0可。負値・NaN・Infinityは0へ丸める
+    // （マイナスの配当という構造的誤用はここでは起こり得ない設計にする。
+    // maxDividendを超える金額は resolveDividendDecision 側で全額拒否される）。
+    dividendDecision: { dividendAmountUsd: safeNonNegative(draft.dividendAmountUsd ?? 0) },
   };
 }
